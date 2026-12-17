@@ -1,0 +1,7 @@
+interface:
+  display_name: "FVG三级信号策略"
+  short_description: "4H缺口定区域，15m连续收盘确认，挂单提醒推送"
+  default_prompt: "使用 $fvg-l3-strategy 检查我的 FVG 三级信号系统运行状态"
+
+policy:
+  allow_implicit_invocation: true

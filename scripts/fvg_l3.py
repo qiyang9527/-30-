@@ -1,0 +1,671 @@
+# -*- coding: utf-8 -*-
+"""
+FVG 三级信号监控器 v5.5（可移植版，逻辑与用户实盘一致）
+=====================================================
+4H 三根 K 线留下缺口，宽度 >= 该品种「近 365 天（1 年）4H FVG 平均宽度 + 加点」-> 才跟踪
+加点：虚拟币永续 +1.0 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.5 个百分点
+有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
+
+L1  价格回到缺口区间                                     -> 内部记录，不推送
+L2  价格贴近缺口远端 near_far_pct（2%）以内              -> 默认推，只报时点不带价
+L3  二级信号之后，15m 连续 consec_bars（4）根收盘同向     -> 第 4 根收盘时推送挂单价/止损价/杠杆
+
+做多：上涨缺口（bullish），回落到下沿 2% 内，L2 之后 15m 连出 4 根收盘抬高
+做空：下跌缺口（bearish），镜像
+
+入场：挂单价 = 第 4 根 15m 的低点（多）/高点（空），等回踩成交，不追市价
+止损（v5.5）：一级(L1)→首次二级(L2) 之间的 15m 极值影线外 stop_buffer（0.2%）
+      做多 = 该区间最低价 ×(1-0.2%)；做空 = 该区间最高价 ×(1+0.2%)。
+      L1 后无 L2、或 L2 后无 L3 都直接弃掉，不产生信号。
+杠杆：risk_pct(5%) ÷ |挂单价-止损价|/挂单价，取整，1~20 倍封顶（杠杆只由止损距离决定，与盈亏比无关）
+盈亏比：1:1.5（v5.5；1:2/1:3 回测对比见 references/backtest-history.md）
+
+路径：所有文件相对本脚本所在目录（可移植），也可用环境变量覆盖：
+  FVG_ROOT      项目根目录，默认 = 本脚本所在目录
+  FVG_WEBHOOK   企业微信机器人地址；为空则只写日志不推送
+"""
+import requests, pandas as pd, numpy as np, json, os, time, sys, socket
+from datetime import datetime, timezone, timedelta
+
+API = "https://fapi.binance.com/fapi/v1/klines"
+CST = timezone(timedelta(hours=8))
+LOCK_PORT = 59991
+
+ROOT = os.environ.get("FVG_ROOT") or os.path.dirname(os.path.abspath(__file__))
+WEBHOOK = os.environ.get("FVG_WEBHOOK", "")
+
+
+def _load_dotenv():
+    """读项目根目录的 .env 文件（KEY=VALUE 每行一个），环境变量优先；没有 .env 就跳过。"""
+    if WEBHOOK:
+        return
+    path = os.path.join(ROOT, ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k and v and k not in os.environ:
+                os.environ[k] = v
+
+
+_load_dotenv()
+WEBHOOK = os.environ.get("FVG_WEBHOOK", "")
+
+CFG = dict(
+    symbols=["BTCUSDT", "ETHUSDT", "XAUUSDT", "XAGUSDT",
+             "SKHYNIXUSDT", "SPCXUSDT"],  # 用户 2026-12-14 指定的 6 个；SOL/BNB 已移出。
+                                          # SKHYNIX/SPCX 是股票类永续，无历史数据、未回测
+    tf_fvg="4h",
+    tf_l1="5m",                 # 一级信号：5m 回到缺口区域
+    tf_l3="15m",                # 三级信号：15m 连续收盘确认
+    min_gap_pct=0.02,           # 4H 缺口最小宽度回退值（仅当近 avg_days 天一个 FVG 都没有时才用）
+    avg_days=365,               # 每品种最小缺口宽度 = 该品种近 N 天（1 年）4H FVG 宽度的算术平均
+    avg_add_pct=1.0,            # 虚拟币永续：均值 + 1.0 个百分点
+    stock_add_pct=0.5,          # 股票类永续：均值 + 0.5 个百分点
+    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（其余都按虚拟币永续 +1.0%）
+    fvg_hist_bars=2400,         # 拉 4H 历史根数（1 年 2190 根 + 余量），用于算上面这个均值
+    max_age_bars=90,            # 缺口最多跟踪 90 根 4H
+    near_far_pct=0.02,          # 价格到达缺口远端 2% 以内 -> 二级信号
+    consec_bars=4,              # 连续 4 根收盘价（回测最优，K=3 只有 49% 正收益）
+    l2_to_l3_max_bars=32,       # 二级到三级最多等 32 根 15m（8小时）
+    max_signal_age_bars=8,      # 信号必须在最近 8 根 15m 内
+    stop_buffer=0.002,          # 止损：L1→首次L2 区间极值影线（多=最低 low / 空=最高 high）外 0.2%
+    rr=1.5,                     # 止盈盈亏比 1:1.5（v5.5；1:1.5/2/3 回测对比见 backtest-history）
+    capital=1000.0,             # 账户本金（U），用于算杠杆和仓位
+    risk_pct=0.05,              # 单笔愿意亏本金的比例
+    max_leverage=20,            # 杠杆上限，超过就截断
+    scan_interval=300,
+    dry_run=False,
+    # ---------- 推送开关 ----------
+    notify_enabled=True,        # 总开关，False 则一条都不推（仍写日志）
+    notify_l1=False,            # 一级信号（5m 价格回到缺口区间）：默认不推
+    notify_l2=True,             # 二级信号（15m 到缺口远端 2% 以内）：默认推
+    notify_l3=True,             # 三级信号（15m 连续 N 根同向收盘）：默认推
+    l1_fresh_bars=3,            # 一级信号只推最近 3 根 5m（15分钟）内新发生的，更早的只记录
+    l2_fresh_bars=2,            # 二级信号只推最近 2 根 15m（30分钟）内新发生的，更早的只记录
+    l2_visit_gap_bars=8,        # 离远端隔开 8 根 15m（2小时）以上再回来，算新的一回，会再推一次
+    data_fail_alert_rounds=3,   # 连续 3 轮（约 15 分钟）所有品种都取不到 K 线 -> 推数据源中断告警
+    state_file=os.path.join(ROOT, "signals_v4_state.json"),
+    log_file=os.path.join(ROOT, "logs", "fvg_v4.log"),
+)
+os.makedirs(os.path.dirname(CFG["log_file"]), exist_ok=True)
+
+
+def log(msg):
+    line = f"[{datetime.now(CST):%Y-%m-%d %H:%M:%S}] {msg}"
+    try: print(line)
+    except Exception: pass
+    try:
+        with open(CFG["log_file"], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception: pass
+
+
+def acquire_single_instance():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", LOCK_PORT)); s.listen(1); return s
+    except OSError:
+        return None
+
+
+BINANCE_OK = True
+
+def _detect_proxy():
+    """代理地址：环境变量 FVG_PROXY 优先，其次读 Windows 系统代理设置。"""
+    p = (os.environ.get("FVG_PROXY") or "").strip()
+    if p:
+        return p if "://" in p else "http://" + p
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        on, _ = winreg.QueryValueEx(k, "ProxyEnable")
+        srv, _ = winreg.QueryValueEx(k, "ProxyServer")
+        if on and srv:
+            if "=" in srv:
+                for part in srv.split(";"):
+                    if part.lower().startswith("https="):
+                        srv = part.split("=", 1)[1]
+            return "http://" + srv.replace("http://", "").replace("https://", "")
+    except Exception:
+        pass
+    return ""
+
+
+PROXY = _detect_proxy()
+_USE_PROXY_FIRST = False     # 直连失败一次后，后续先走代理，避免每轮白等超时
+_PREF_FAILS = 0              # 首选路连续失败次数，满 3 次才换路
+_BINANCE_DOWN_AT = 0.0       # 切到 Gate 的时刻，满 1 小时回切试探一次
+
+
+# 数据源中断告警：连续 N 轮全部品种取数失败就推一条，恢复后再推一条（避免沉默失明）
+_FAIL_ROUNDS = 0
+_OUTAGE_ON = False
+
+
+def fetch(symbol, tf, limit=500, retries=2, end_time=None):
+    global BINANCE_OK, _USE_PROXY_FIRST, _PREF_FAILS, _BINANCE_DOWN_AT
+    # 掉到 Gate 满 1 小时回切试探币安，代理恢复后能自己回来
+    if not BINANCE_OK and _BINANCE_DOWN_AT and time.time() - _BINANCE_DOWN_AT > 3600:
+        BINANCE_OK = True
+        _BINANCE_DOWN_AT = 0.0
+        log("回切试探 Binance 主源")
+    if BINANCE_OK:
+        # 路线粘性：首选路保持不动，只有连续 3 次首选失败才换路（避免每轮来回抖）
+        if PROXY:
+            routes = [PROXY, None] if _USE_PROXY_FIRST else [None, PROXY]
+        else:
+            routes = [None]
+        got, ok_idx = None, None
+        for idx, route in enumerate(routes[:2]):
+            px = {"http": route, "https": route} if route else None
+            try:
+                params = dict(symbol=symbol, interval=tf, limit=min(limit, 1500))
+                if end_time is not None:
+                    params["endTime"] = int(end_time)
+                r = requests.get(API, params=params,
+                                 timeout=15 if px else 6, proxies=px)
+                if r.status_code != 200:
+                    time.sleep(1); continue
+                k = r.json()
+                if not k: break
+                df = pd.DataFrame(k, columns=["open_time","open","high","low","close","volume",
+                                             "close_time","qv","n","tb","tq","ig"])
+                df["dt"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert(CST)
+                for c in ["open","high","low","close","volume"]:
+                    df[c] = df[c].astype(float)
+                _d = df[["dt","open","high","low","close","volume"]].set_index("dt").iloc[:-1]
+                if len(_d) > 0:
+                    got, ok_idx = _d, idx
+                    break
+            except Exception:
+                time.sleep(1)
+        if got is not None:
+            if ok_idx == 0:
+                _PREF_FAILS = 0
+            else:
+                _PREF_FAILS += 1
+                if _PREF_FAILS >= 3:
+                    _USE_PROXY_FIRST = not _USE_PROXY_FIRST
+                    _PREF_FAILS = 0
+                    log(f"数据源换路：首选连挂 3 次，改为{'走代理' if _USE_PROXY_FIRST else '直连'}")
+            return got
+        BINANCE_OK = False
+        _BINANCE_DOWN_AT = time.time()
+        log("Binance 直连与代理均失败，已切换到 Gate.io 永续备用源")
+    return fetch_gate(symbol, tf, limit, end_time=end_time)
+
+
+GATE_API = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
+
+
+def fetch_gate(symbol, tf, limit=500, retries=3, end_time=None):
+    contract = symbol.replace("USDT", "_USDT")
+    for _ in range(retries):
+        try:
+            params = dict(contract=contract, interval=tf, limit=min(limit, 1000))
+            if end_time is not None:
+                params["to"] = int(end_time // 1000)
+            r = requests.get(GATE_API, params=params, timeout=20)
+            if r.status_code != 200:
+                time.sleep(2); continue
+            k = r.json()
+            if not k:
+                time.sleep(2); continue
+            df = pd.DataFrame(k)
+            df["dt"] = pd.to_datetime(df["t"].astype("int64"), unit="s", utc=True).dt.tz_convert(CST)
+            df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+            for c in ["open", "high", "low", "close", "volume"]:
+                df[c] = df[c].astype(float)
+            df = df.sort_values("dt")
+            return df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt").iloc[:-1]
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+def fetch_hist(symbol, tf, limit):
+    """取最近 limit 根 K 线；单页上限 1000，超过就按 endTime 往前翻页拼起来（1 年 4H ≈ 2190 根）。"""
+    parts, got, end = [], 0, None
+    while got < limit:
+        n = min(1000, limit - got)
+        d = fetch(symbol, tf, n, end_time=end)
+        if d is None or len(d) == 0:
+            break
+        parts.append(d); got += len(d)
+        if len(d) < n - 1:      # Binance 会丢掉未收盘的那一根，少 1 根算正常；再少就是翻到头了
+            break
+        end = int(d.index[0].value // 10**6) - 1
+        time.sleep(0.12)
+    if not parts:
+        return None
+    out = pd.concat(parts).sort_index()
+    return out[~out.index.duplicated(keep="last")]
+
+
+def find_fvgs(df, min_pct):
+    out = []
+    h, l = df["high"].values, df["low"].values
+    for i in range(2, len(df)):
+        if l[i-2] > h[i]:
+            top, bot = l[i-2], h[i]
+            if (top-bot)/bot >= min_pct:
+                out.append(dict(i=i, kind="bearish", top=top, bottom=bot,
+                                born=df.index[i], width=(top-bot)/bot*100))
+        elif h[i-2] < l[i]:
+            bot, top = h[i-2], l[i]
+            if (top-bot)/bot >= min_pct:
+                out.append(dict(i=i, kind="bullish", top=top, bottom=bot,
+                                born=df.index[i], width=(top-bot)/bot*100))
+    return out
+
+
+def gap_mean_pct(df4, days=365):
+    """最近 days 天 4H FVG 宽度的算术平均值（百分数，如 0.37 表示 0.37%）；样本不足返回 None。"""
+    if df4 is None or len(df4) < 3:
+        return None
+    cut = df4.index[-1] - pd.Timedelta(days=days)
+    sub = df4[df4.index >= cut]
+    if len(sub) < 3:
+        return None
+    fvgs = find_fvgs(sub, 0.0)
+    if not fvgs:
+        return None
+    return float(np.mean([f["width"] for f in fvgs]))
+
+
+def add_pct_for(sym, cfg):
+    """该品种的加点：股票类永续 stock_add_pct（0.5），其余（虚拟币等）avg_add_pct（1.0）。"""
+    stocks = [x.upper() for x in cfg.get("stock_symbols", [])]
+    if sym and sym.upper() in stocks:
+        return cfg.get("stock_add_pct", 0.5)
+    return cfg.get("avg_add_pct", 1.0)
+
+
+def symbol_min_gap(df4, cfg, sym=None):
+    """该品种 4H FVG 的最小宽度（比例）与均值（百分数）。
+    规则：近 avg_days 天 FVG 宽度算术平均 + 加点（虚拟币 +1.0 / 股票类 +0.5 个百分点）；
+    没有样本则回退 min_gap_pct。"""
+    avg = gap_mean_pct(df4, cfg.get("avg_days", 365))
+    if avg is None:
+        return cfg["min_gap_pct"], None
+    return (avg + add_pct_for(sym, cfg)) / 100.0, avg
+
+
+def expire_time(df4, fvg):
+    """返回缺口被 4H 实体收盘穿透远端的时间；永不失效则返回一个极远时间。
+    用于回测时点判断：只看信号发生时缺口是否还活着，不看它后来死没死。"""
+    top, bot, kind = fvg["top"], fvg["bottom"], fvg["kind"]
+    sub = df4[df4.index > fvg["born"]]
+    c = sub["close"].values
+    hit = (c < bot) if kind == "bullish" else (c > top)
+    idx = np.flatnonzero(hit)
+    if len(idx) == 0:
+        return df4.index[-1] + pd.Timedelta(days=36500)
+    return sub.index[idx[0]]
+
+
+def is_valid(df4, fvg):
+    """4H 实体收盘是否已穿透远端 -> 失效（实时用，df4 只到当前时刻）
+    注意：回测/统计不要用它做全期过滤，会引入未来函数，改用 expire_time。"""
+    top, bot, kind = fvg["top"], fvg["bottom"], fvg["kind"]
+    sub = df4[df4.index > fvg["born"]]
+    c = sub["close"].values
+    if kind == "bullish":
+        return not (c < bot).any()
+    return not (c > top).any()
+
+
+def check_levels(df5, df15, fvg, cfg):
+    """
+    返回各级信号"首次发生"的时点：
+      l1_time / l1_rows_from_end / l1_close : 5m 首次回到缺口区间
+      l2_time / l2_rows_from_end / l2_price : 15m 首次走到缺口远端 near_far_pct 以内
+      l3 : 三级信号（含挂单价/止损位所需数据），没有则 None
+    """
+    top, bot, kind = fvg["top"], fvg["bottom"], fvg["kind"]
+    res = dict(l1_time=None, l1_rows_from_end=None, l1_close=None,
+               l2_time=None, l2_rows_from_end=None, l2_price=None, l2_events=[], l3=None)
+
+    # ---- L1：5m 首次进入缺口 ----
+    sub5 = df5[df5.index > fvg["born"]]
+    if len(sub5) >= 2:
+        h5 = sub5["high"].values; l5 = sub5["low"].values; c5 = sub5["close"].values
+        n5 = len(sub5)
+        for j in range(n5):
+            if l5[j] <= top and h5[j] >= bot:
+                res.update(l1_time=sub5.index[j], l1_rows_from_end=n5 - 1 - j, l1_close=c5[j])
+                break
+
+    # ---- L2 / L3：15m ----
+    sub = df15[df15.index > fvg["born"]]
+    if len(sub) < cfg["consec_bars"] + 1: return res
+    h = sub["high"].values; l = sub["low"].values; c = sub["close"].values
+    n = len(sub); k = cfg["consec_bars"]
+
+    # ---- L2：价格先回到缺口区（L1），之后再靠近远端 near_far_pct 以内，只记这一回的第一次 ----
+    thr = bot * (1 + cfg["near_far_pct"]) if kind == "bullish" else top * (1 - cfg["near_far_pct"])
+    sep = cfg.get("l2_visit_gap_bars", 8)
+    in_zone = (l <= top) & (h >= bot)
+    zone_idx = int(np.argmax(in_zone)) if in_zone.any() else n   # 首次回到缺口区的 15m 序号
+    hits = []
+    last_j = -10 ** 9
+    for j in range(zone_idx, n):
+        hit = (l[j] <= thr) if kind == "bullish" else (h[j] >= thr)
+        if not hit: continue
+        if j - last_j > sep:                      # 隔开 sep 根以上算新的一回
+            hits.append(dict(time=sub.index[j], price=c[j], rows_from_end=n - 1 - j, idx=j))
+        last_j = j
+    res["l2_events"] = hits
+    if hits:
+        res.update(l2_time=hits[0]["time"], l2_rows_from_end=hits[0]["rows_from_end"],
+                   l2_price=hits[0]["price"])
+
+    # ---- L3：二级信号之后，15m 连续 consec_bars 根收盘同向 ----
+    hit_idx = [e["idx"] for e in hits]
+    for j in range(k-1, n):
+        s = j - k + 1                              # 四连第一根的序号
+        if kind == "bullish":
+            if not all(c[x] > c[x-1] for x in range(s, j+1)): continue
+        else:
+            if not all(c[x] < c[x-1] for x in range(s, j+1)): continue
+
+        # 必须已有二级信号：二级在四连第一根之前/当根，且三级距二级不超过窗口
+        if not any(e <= s and j - e <= cfg["l2_to_l3_max_bars"] for e in hit_idx):
+            continue
+        # 止损参照（v5.5）：L1（15m 首次回区 zone_idx）→ 首次 L2（hits[0]）之间的区间极值影线
+        # 做多取该区间最低 low、做空取最高 high，再外 stop_buffer；能走到这里说明已有 L2（上面已要求 hit_idx）
+        h0 = hits[0]["idx"]
+        za = zone_idx if zone_idx <= h0 else 0
+        stop_wick = l[za:h0+1].min() if kind == "bullish" else h[za:h0+1].max()
+        res["l3"] = dict(time=sub.index[j], close=c[j],
+                         bar_low=l[j], bar_high=h[j],              # 第四根 15m 的高低点（挂单位置）
+                         first_low=l[s], first_high=h[s],          # 四连第一根的低/高点（旧口径，保留）
+                         stop_wick=float(stop_wick),               # L1→首次L2 区间极值影线（多=最低 low / 空=最高 high）
+                         rows_from_end=n-j)
+        break
+    return res
+
+
+def check_signal(df5, df15, fvg, cfg):
+    """兼容旧接口：(三级信号, 是否发生过一级回区)"""
+    r = check_levels(df5, df15, fvg, cfg)
+    return r["l3"], r["l1_time"] is not None
+
+
+def push(text):
+    if CFG.get("dry_run"):
+        log("[dry_run] 不推送"); return True
+    if not WEBHOOK:
+        log("未配置 FVG_WEBHOOK，本次不推送（内容见下行）"); log(text.replace("\n", " | ")); return False
+    try:
+        r = requests.post(WEBHOOK, json={"msgtype": "markdown", "markdown": {"content": text}}, timeout=15)
+        j = r.json(); ok = j.get("errcode") == 0
+        log(f"推送{'成功' if ok else '失败'} {j}")
+        return ok
+    except Exception as e:
+        log(f"推送异常 {e}"); return False
+
+
+def _prune_l2(st, keep_days=3):
+    """清掉 pushed_l2 里超过 keep_days 天的事件记录（只删带时间戳的），防止状态文件无限膨胀。
+    老事件远超 2 根 15m 的新鲜窗口，删了只会被静默重新登记，不会补推。"""
+    from datetime import datetime, timedelta
+    cut = datetime.now(CST) - timedelta(days=keep_days)
+    out, dropped = [], 0
+    for k in st.get("pushed_l2", []):
+        parts = k.split("|")
+        if len(parts) < 5:          # SYM|kind|born|L2 这种缺口级标记，保留
+            out.append(k); continue
+        try:
+            t = datetime.fromisoformat(parts[4])
+            if t < cut:
+                dropped += 1; continue
+        except Exception:
+            pass
+        out.append(k)
+    st["pushed_l2"] = out
+    return dropped
+
+
+def load_state():
+    st = {"pushed": [], "pushed_l1": [], "pushed_l2": []}
+    if os.path.exists(CFG["state_file"]):
+        try:
+            old = json.load(open(CFG["state_file"], encoding="utf-8"))
+            for key in st:
+                st[key] = old.get(key, [])
+        except Exception:
+            pass
+    n = _prune_l2(st)
+    if n:
+        log(f"状态清理：删除 {n} 条 3 天前的二级事件记录，剩余 {len(st['pushed_l2'])} 条")
+    return st
+
+
+def save_state(st):
+    json.dump(st, open(CFG["state_file"], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def key_of(sym, fvg):
+    return f"{sym}|{fvg['kind']}|{fvg['born'].isoformat()}"
+
+
+_MINPCT_SEEN = {}
+
+
+def _log_min_pct(sym, avg, min_pct, cfg):
+    """最小缺口宽度变化时才写日志，避免每轮刷屏。"""
+    addp = add_pct_for(sym, cfg)
+    if avg is None:
+        tag = f"fallback:{min_pct:.4f}"
+    else:
+        tag = f"{avg:.2f}+{addp:g}={min_pct*100:.2f}%"
+    if _MINPCT_SEEN.get(sym) == tag:
+        return
+    _MINPCT_SEEN[sym] = tag
+    days = cfg.get("avg_days", 365)
+    if avg is None:
+        log(f"{sym} 近{days}天无 FVG 样本 -> 最小缺口宽度用回退值 {min_pct*100:.2f}%")
+    else:
+        log(f"{sym} 近{days}天 FVG 宽度均值 {avg:.2f}% + {addp:g}% "
+            f"-> 最小缺口宽度 {min_pct*100:.2f}%")
+
+
+def scan_once(cfg, st):
+    global _FAIL_ROUNDS, _OUTAGE_ON
+    new = 0
+    ok_syms, bad_syms = [], []
+    for sym in cfg["symbols"]:
+        d4 = fetch_hist(sym, cfg["tf_fvg"], limit=cfg.get("fvg_hist_bars", 2400))
+        d5 = fetch(sym, cfg["tf_l1"], limit=1500)
+        d15 = fetch(sym, cfg["tf_l3"], limit=600)
+        if d4 is None or d5 is None or d15 is None:
+            bad_syms.append(sym)
+            log(f"{sym} 数据拉取失败"); continue
+        ok_syms.append(sym)
+
+        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（虚拟币 1.0 / 股票类 0.5）
+        min_pct, med = symbol_min_gap(d4, cfg, sym)
+        _log_min_pct(sym, med, min_pct, cfg)
+
+        for f in find_fvgs(d4, min_pct):
+            if len(d4)-1-f["i"] > cfg["max_age_bars"]: continue
+            base = key_of(sym, f)
+            sgn = 1 if f["kind"] == "bullish" else -1
+            direction = "做多" if f["kind"] == "bullish" else "做空"
+            kind_txt = "上涨缺口" if f["kind"] == "bullish" else "下跌缺口"
+
+            # 4H 实体收盘已穿透远端 -> 整个缺口作废，三个级别一起归档
+            if not is_valid(d4, f):
+                if base not in st["pushed"]: st["pushed"].append(base)
+                if (base + "|L1") not in st["pushed_l1"]: st["pushed_l1"].append(base + "|L1")
+                if (base + "|L2") not in st["pushed_l2"]: st["pushed_l2"].append(base + "|L2")
+                continue
+
+            lv = check_levels(d5, d15, f, cfg)
+
+            # ================= 一级信号：价格回到缺口区间 =================
+            if cfg["notify_l1"] and lv["l1_time"] is not None and (base + "|L1") not in st["pushed_l1"]:
+                if lv["l1_rows_from_end"] <= cfg["l1_fresh_bars"]:
+                    msg = (f"### ⚪ FVG 一级信号 · {sym}\n"
+                           f"**{direction}（{kind_txt}）· 价格已回到缺口区间**\n"
+                           f"> 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）\n"
+                           f"> 回区时间：`{lv['l1_time']:%m-%d %H:%M}`　当时价 `{lv['l1_close']:,.4f}`\n"
+                           f"> 一级只是回到缺口，还没到远端，先不给挂单价")
+                    log(f"{sym} L1 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f}")
+                    if cfg["notify_enabled"] and push(msg):
+                        st["pushed_l1"].append(base + "|L1"); new += 1
+                else:
+                    st["pushed_l1"].append(base + "|L1")   # 发生太久，只记录不补推
+
+            # ================= 二级信号：到缺口远端 2% 以内（每一回只报第一次）=================
+            if cfg["notify_l2"]:
+                far = "下沿" if f["kind"] == "bullish" else "上沿"
+                for ev in lv.get("l2_events", []):
+                    key2 = f"{base}|L2|{ev['time'].isoformat()}"
+                    if key2 in st["pushed_l2"]: continue
+                    if ev["rows_from_end"] <= cfg["l2_fresh_bars"]:
+                        msg = (f"### 🟡 FVG 二级信号 · {sym}\n"
+                               f"**{direction}（{kind_txt}）· 价格已到缺口远端 {cfg['near_far_pct']*100:g}% 以内**\n"
+                               f"> 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）· 远端{far}\n"
+                               f"> 到达时间：`{ev['time']:%m-%d %H:%M}`　当时价 `{ev['price']:,.4f}`\n"
+                               f"> 接下来等 15m 连续 {cfg['consec_bars']} 根同向收盘，出三级信号再给挂单价")
+                        log(f"{sym} L2 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f}")
+                        if cfg["notify_enabled"] and push(msg):
+                            st["pushed_l2"].append(key2); new += 1
+                    else:
+                        st["pushed_l2"].append(key2)   # 发生太久，只记录不补推
+
+            # ================= 三级信号 =================
+            if not cfg["notify_l3"] or base in st["pushed"]:
+                continue
+            sig = lv["l3"]
+            if sig is None: continue
+
+            if sig["rows_from_end"] > cfg["max_signal_age_bars"]:
+                st["pushed"].append(base); continue        # 信号太旧，归档
+
+            # 挂单价：第四根 15m 的低点（做多）/ 高点（做空），等回踩成交
+            limit_price = sig["bar_low"] if sgn > 0 else sig["bar_high"]
+            # 止损（v5.5）：L1→首次L2 区间极值影线（多=最低 low / 空=最高 high），再外 0.2%
+            stop = (sig["stop_wick"] * (1 - cfg["stop_buffer"]) if sgn > 0
+                    else sig["stop_wick"] * (1 + cfg["stop_buffer"]))
+            if (limit_price - stop) * sgn <= 0:
+                st["pushed"].append(base); continue
+
+            dist_pct = abs(limit_price - stop) / limit_price
+            lev_raw = cfg["risk_pct"] / dist_pct if dist_pct > 0 else cfg["max_leverage"]
+            lev = max(1, min(int(round(lev_raw)), cfg["max_leverage"]))
+            lev_capped = lev_raw > cfg["max_leverage"]
+            notional = cfg["capital"] * lev
+            loss_at_stop = notional * dist_pct
+            tp = limit_price + sgn * cfg["rr"] * abs(limit_price - stop)
+            arrow = "🟢" if f["kind"] == "bullish" else "🔴"
+            far = "下沿" if f["kind"] == "bullish" else "上沿"
+            msg = (f"### {arrow} FVG 三级信号 · {sym}\n"
+                   f"**方向：{direction}**\n"
+                   f"> **挂单价：`{limit_price:,.4f}`**（第 4 根 15m {'低点' if sgn>0 else '高点'}，等回踩成交）\n"
+                   f"> **止损价：`{stop:,.4f}`**（L1→首次L2 区间{'最低' if sgn>0 else '最高'}影线外 0.2%，距挂单 {dist_pct*100:.2f}%）\n"
+                   f"> **建议杠杆：`{lev} 倍`**（{cfg['risk_pct']*100:g}% ÷ {dist_pct*100:.2f}%{('，已封顶 ' + str(cfg['max_leverage']) + 'x') if lev_capped else ''}）\n"
+                   f"> 名义 `≈ {notional:,.0f} U`　打到止损亏 `≈ {loss_at_stop:,.0f} U`（本金 {loss_at_stop/cfg['capital']*100:.1f}%）\n"
+                   f"> 1:{cfg['rr']:g} 止盈参考：`{tp:,.4f}`\n"
+                   f"> 4H 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）· 现价 `{sig['close']:,.4f}`\n"
+                   f"> 15m 收盘价连续 {cfg['consec_bars']} 根{'涨' if f['kind']=='bullish' else '跌'}确认 · {sig['time']:%m-%d %H:%M}")
+            log(f"{sym} L3 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f} 现价 {sig['close']:.4f}")
+            if cfg["notify_enabled"] and push(msg):
+                st["pushed"].append(base); new += 1
+
+    # ================= 数据源中断告警（全部品种取不到就算瞎了） =================
+    if not ok_syms:
+        _FAIL_ROUNDS += 1
+        mins = _FAIL_ROUNDS * cfg["scan_interval"] // 60
+        if _FAIL_ROUNDS >= cfg.get("data_fail_alert_rounds", 3) and not _OUTAGE_ON:
+            _OUTAGE_ON = True
+            log(f"数据源中断：连续 {_FAIL_ROUNDS} 轮全部品种失败，发告警")
+            if cfg["notify_enabled"]:
+                push(f"### ⚠️ 数据源中断\n"
+                     f"**监控现在取不到任何 K 线，等于瞎了**\n"
+                     f"> 连续 `{_FAIL_ROUNDS}` 轮（约 `{mins}` 分钟）全部 `{len(cfg['symbols'])}` 个品种拉取失败\n"
+                     f"> 币安合约接口与 Gate 备用源都没响应，请检查网络/路由器；恢复后会自动再推一条")
+        elif _FAIL_ROUNDS < cfg.get("data_fail_alert_rounds", 3):
+            log(f"本轮全部品种取数失败（第 {_FAIL_ROUNDS} 轮，暂不告警）")
+    else:
+        if _OUTAGE_ON:
+            log(f"数据源恢复（中断约 {_FAIL_ROUNDS * cfg['scan_interval'] // 60} 分钟）")
+            if cfg["notify_enabled"]:
+                push(f"### ✅ 数据源已恢复\n"
+                     f"> 中断约 `{_FAIL_ROUNDS * cfg['scan_interval'] // 60}` 分钟，现已恢复取数\n"
+                     f"> 本轮正常 `{len(ok_syms)}/{len(cfg['symbols'])}` 个品种")
+        elif bad_syms:
+            log(f"部分品种取数失败：{','.join(bad_syms)}")
+        _OUTAGE_ON = False
+        _FAIL_ROUNDS = 0
+
+    for key in ("pushed", "pushed_l1", "pushed_l2"):
+        st[key] = st[key][-500:]
+    save_state(st)
+    return new
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "loop"
+
+    if mode == "test":
+        if not WEBHOOK:
+            print("!! 还没配置企业微信 Webhook，消息发不出去。")
+            print("   任选一种：")
+            print('   1) 环境变量：setx FVG_WEBHOOK "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key"')
+            print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
+            sys.exit(1)
+        names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
+        ok = push(f"### ✅ FVG 信号监控 v5.5\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
+        sys.exit(0 if ok else 1)
+
+    if mode == "init":
+        st = {"pushed": [], "pushed_l1": [], "pushed_l2": []}
+        n = 0
+        for sym in CFG["symbols"]:
+            d4 = fetch_hist(sym, CFG["tf_fvg"], limit=CFG.get("fvg_hist_bars", 2400))
+            if d4 is None: continue
+            min_pct, med = symbol_min_gap(d4, CFG, sym)
+            if med is None:
+                log(f"{sym} 近{CFG.get('avg_days',365)}天无 FVG 样本，用回退值 {min_pct*100:.2f}%")
+            else:
+                log(f"{sym} 最小缺口宽度 {min_pct*100:.2f}%（近{CFG.get('avg_days',365)}天均值 {med:.2f}% + {add_pct_for(sym, CFG):g}%）")
+            for f in find_fvgs(d4, min_pct):
+                base = key_of(sym, f)
+                for lst, sfx in (("pushed", ""), ("pushed_l1", "|L1"), ("pushed_l2", "|L2")):
+                    st[lst].append(base + sfx)
+                n += 1
+        save_state(st)
+        log(f"初始化完成：归档 {n} 个缺口（三个级别都归档），之后只推新信号")
+        sys.exit(0)
+
+    if mode == "once":
+        st = load_state(); n = scan_once(CFG, st)
+        log(f"单次扫描完成，新信号 {n} 个"); sys.exit(0)
+
+    if mode == "loop":
+        lock = acquire_single_instance()
+        if lock is None:
+            log("已有实例在运行，本次退出"); sys.exit(0)
+        log("="*60); log(f"FVG 信号监控 v5.5 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
+        log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
+        if not WEBHOOK:
+            log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"
+                "配置方法见 SKILL.md 或 references/operations.md")
+        st = load_state()
+        while True:
+            try:
+                n = scan_once(CFG, st)
+                if n: log(f"本轮推送 {n} 条")
+            except Exception as e:
+                log(f"扫描异常 {e}")
+            time.sleep(CFG["scan_interval"])
