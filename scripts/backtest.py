@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """FVG 三级信号 · 回测引擎（可移植版，v5.7 中点L2+确认后L3）
 口径与实盘一致：
   4H FVG 宽度 >= 该品种近 365 天 4H FVG 宽度均值 + 加点（虚拟币永续 +1.0% / 股票类 SKHYNIX·SPCX +0.5%）（逐缺口时点计算）
@@ -45,10 +45,10 @@ NAMES = {"BTCUSDT": "BTC", "ETHUSDT": "ETH", "SOLUSDT": "SOL", "XRPUSDT": "XRP",
 DATA = os.path.join(HERE, "data", "bt_cache")
 os.makedirs(DATA, exist_ok=True)
 
-K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 2.5   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点；v5.8 RR=2.5
+K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 3.0   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点；v6.0 RR=3.0
 RETRACE = 0.5   # v5.7：L2 回踩缺口比例，0.5=中点（替代原 NEAR 远端 2%）
 STOP_BUF, MAX_WAIT, WAIT_BARS, MAX_HOLD = 0.002, 32, 32, 480
-AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 1.0, 90
+AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 0.5, 90
 STOCK_ADD_PCT = 0.5
 STOCK_SYMS = {"SKHYNIXUSDT", "SPCXUSDT"}     # 股票类永续：+0.5%；其余（虚拟币等）：+1.0%
 RISK, MAX_LEV = 0.05, 20
@@ -60,9 +60,9 @@ CACHE_FRESH_HOURS = 24 * 7                   # 历史回测缓存新鲜度：7 �
 # 止损模式：l1l2=v5.5 新规则（L1 首次进缺口 → L2 首次贴远端 之间的极值影线外扩）；
 #          farwick=v5.4 旧规则（L1 → L3 影线）
 STOP_MODE = "l1l2"
-TREND_MODE = "none"      # 可选趋势过滤：none / sma50 / sma200（4H 收盘价 vs 均线，信号确认时点判定）
-LONG_ONLY = False        # 只做多
-LEV_MIN, LEV_MAX = 0.0, 999.0   # 杠杆过滤（按 5%/止损距离 取整后的杠杆）
+TREND_MODE = "sma200"    # v6.0 默认：4H 趋势同向（none / sma50 / sma200）
+LONG_ONLY = True         # v6.0 默认：只做多
+LEV_MIN, LEV_MAX = 4.0, 10.0   # v6.0 默认：杠杆过滤 4~10x（按 5%/止损距离 取整后的杠杆）
 
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--days", type=int, default=365)
@@ -79,7 +79,7 @@ _ap.add_argument("--stop-mode", default=STOP_MODE, choices=["l1l2", "farwick"],
                 help="l1l2=v5.5 L1→L2 极值影线；farwick=v5.4 L1→L3 影线")
 _ap.add_argument("--trend", default=TREND_MODE, choices=["none", "sma50", "sma200"],
                 help="趋势过滤：信号方向须与 4H 均线方向一致（多=收盘>均线，空=收盘<均线）")
-_ap.add_argument("--long-only", action="store_true", help="只做多")
+_ap.add_argument("--long-only", action="store_true", default=LONG_ONLY, help="只做多")
 _ap.add_argument("--lev-min", type=float, default=LEV_MIN, help="只保留该杠杆及以上的信号")
 _ap.add_argument("--lev-max", type=float, default=LEV_MAX, help="只保留该杠杆及以下的信号")
 if __name__ == "__main__":
@@ -454,7 +454,7 @@ def run_symbol(sym, cap0=CAP0):
 
 
 if __name__ == "__main__":
-    print(f"[v5.8 9品种 RR1:{RR:g}] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　L2=回踩缺口{RETRACE*100:.0f}%中点　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
+    print(f"[v6.0 9品种 RR1:{RR:g} 趋势={TREND_MODE} 只多={LONG_ONLY} 杠杆={LEV_MIN:g}-{LEV_MAX:g}x] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　L2=回踩缺口{RETRACE*100:.0f}%中点　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
     print()
     res = []
     for s in SYMS:
@@ -497,3 +497,4 @@ if __name__ == "__main__":
         print(f"  合计 {CAP0:,.0f}U -> {total:,.0f}U  ({(total/CAP0-1)*100:+.2f}%)")
     print()
     print("回撤口径：(浮)=持仓按 15m 收盘盯市、含浮动盈亏（主口径，对照 GPT 修正版）；(已)=仅平仓已实现权益（旧口径）。")
+
