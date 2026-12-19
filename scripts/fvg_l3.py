@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v6.0（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v6.1（可移植版，逻辑与用户实盘一致）
 =====================================================
-v6.0（2026-12-19）：精华版 —— 历代正收益因子组合：缺口加点统一 +0.5%（虚拟币从 +1.0% 降到 +0.5%，机会约 +48%）；4H SMA200 趋势同向（信号确认时最近已收盘 4H 收盘价 > SMA200）；只做多（空头缺口跳过）；杠杆过滤 4~10x；止盈 RR 1:3。其余规则同 v5.8。
+v6.1（2026-12-19）：v6.0 精华版基础上去掉只做多限制，多空双向都做（做空要求 4H 收盘 < SMA200 顺势）。其余不变：缺口加点统一 +0.5%、4H SMA200 趋势同向、杠杆过滤 4~10x、止盈 RR 1:3。
 v5.8（2026-12-19）：① 盈亏比 RR 1:1.5 -> 1:2.5；② 标的扩到 9 个：原 6 个 + SOLUSDT / XRPUSDT / BNBUSDT；
 ③ 新增 BLACKLIST 永久黑名单（DOGEUSDT），每月更新标的时自动剔除。实盘与回测同步。
 v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
@@ -91,7 +91,7 @@ CFG = dict(
     # ---- v6.0 精华过滤（历代正收益因子：4H SMA200 趋势同向 + 只做多 + 杠杆 4~10x）----
     trend_filter=True,          # 4H 趋势过滤：信号确认时最近已收盘 4H 收盘价须在 SMA200 上方（做多）
     trend_ma=200,               # 趋势均线根数（4H）
-    long_only=True,             # 只做多（空头缺口直接跳过，不推 L2/L3）
+    long_only=False,            # v6.1：多空双向都做（做空仍需 4H 趋势同向：收盘 < SMA200）
     lev_min=4,                  # 杠杆下限：5% ÷ 止损距离 取整后 <4x 的信号过滤
     lev_max=10,                 # 杠杆上限：>10x 的信号过滤
     capital=1000.0,             # 账户本金（U），用于算杠杆和仓位
@@ -547,8 +547,8 @@ def scan_once(cfg, st):
             sgn = 1 if f["kind"] == "bullish" else -1
             direction = "做多" if f["kind"] == "bullish" else "做空"
             kind_txt = "上涨缺口" if f["kind"] == "bullish" else "下跌缺口"
-            # v6.0 只做多：空头缺口直接跳过（不推 L2/L3）
-            if cfg.get("long_only", True) and sgn < 0:
+            # v6.0 只做多开关：默认 v6.1 双向（long_only=False），仅开关打开时跳过空头缺口
+            if cfg.get("long_only", False) and sgn < 0:
                 continue
 
             # 4H 实体收盘已穿透远端 -> 整个缺口作废，三个级别一起归档
@@ -689,7 +689,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v6.0\n> 4H 缺口(≥近1年均值+统一+0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 只做多 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v6.1\n> 4H 缺口(≥近1年均值+统一+0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -720,7 +720,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v6.0 启动（4H缺口≥近1年均值+统一+0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 只做多 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v6.1 启动（4H缺口≥近1年均值+统一+0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"

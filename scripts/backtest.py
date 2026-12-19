@@ -61,7 +61,7 @@ CACHE_FRESH_HOURS = 24 * 7                   # 历史回测缓存新鲜度：7 �
 #          farwick=v5.4 旧规则（L1 → L3 影线）
 STOP_MODE = "l1l2"
 TREND_MODE = "sma200"    # v6.0 默认：4H 趋势同向（none / sma50 / sma200）
-LONG_ONLY = True         # v6.0 默认：只做多
+LONG_ONLY = False        # v6.1 默认：多空双向（加 --long-only 可切回只做多）
 LEV_MIN, LEV_MAX = 4.0, 10.0   # v6.0 默认：杠杆过滤 4~10x（按 5%/止损距离 取整后的杠杆）
 
 _ap = argparse.ArgumentParser()
@@ -79,7 +79,7 @@ _ap.add_argument("--stop-mode", default=STOP_MODE, choices=["l1l2", "farwick"],
                 help="l1l2=v5.5 L1→L2 极值影线；farwick=v5.4 L1→L3 影线")
 _ap.add_argument("--trend", default=TREND_MODE, choices=["none", "sma50", "sma200"],
                 help="趋势过滤：信号方向须与 4H 均线方向一致（多=收盘>均线，空=收盘<均线）")
-_ap.add_argument("--long-only", action="store_true", default=LONG_ONLY, help="只做多")
+_ap.add_argument("--long-only", action="store_true", default=LONG_ONLY, help="只做多（默认多空双向）")
 _ap.add_argument("--lev-min", type=float, default=LEV_MIN, help="只保留该杠杆及以上的信号")
 _ap.add_argument("--lev-max", type=float, default=LEV_MAX, help="只保留该杠杆及以下的信号")
 if __name__ == "__main__":
