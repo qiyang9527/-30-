@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v6.1（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v6.2（修复版，可移植，逻辑与用户实盘一致）
 =====================================================
-v6.1（2026-12-19，本次实盘口径）：v6.0 精华版（4H SMA200 趋势同向 + 只做多 + 杠杆 4~10x + RR 1:3 + 统一加点 +0.5%）
-基础上恢复空头（long_only=False），做空要求 4H 收盘 < SMA200 顺势。缺口加点统一 +0.5 个百分点。
-v6.2 曾把加点降到 +0.2%，实盘已放弃（机会变多、期望变差）。
+v6.2（2026-12-19）：在 v6.1（多空双向 + 4H SMA200 趋势同向 + 杠杆 4~10x + RR 1:3）基础上
+把缺口加点统一降到 +0.2%，扩大机会池。
+本版 = v6.2 审计修复版 + 实盘链路修复（15m 窗口覆盖满跟踪期 / 翻页不丢已收盘K线 / 归档守门 /
+Gate 代理 / 历史缓存 / 每轮心跳 / state 版本自动归档）。
 v5.8（2026-12-19）：① 盈亏比 RR 1:1.5 -> 1:2.5；② 标的扩到 9 个：原 6 个 + SOLUSDT / XRPUSDT / BNBUSDT；
 ③ 新增 BLACKLIST 永久黑名单（DOGEUSDT），每月更新标的时自动剔除。实盘与回测同步。
 v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
@@ -13,7 +14,8 @@ v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中�
 v5.6（2026-12-19）：L3 四连判断在首根 s=0 时不再误取 c[-1]（最新一根），与回测引擎 v5.6 对齐；
 止损窗口兜底与实盘一致；策略参数（止损 L1→首次L2、RR1.5、缺口阈值、5% 杠杆）不变。全程只用已收盘 K 线。
 4H 三根 K 线留下缺口，宽度 >= 该品种「近 365 天（1 年）4H FVG 平均宽度 + 加点」-> 才跟踪
-加点：虚拟币永续 +0.5 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.5 个百分点有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
+加点：虚拟币永续 +0.2 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.2 个百分点
+有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
 
 L1  价格回到缺口区间                                     -> 内部记录，不推送
 L2  价格至少回踩缺口一半（中点 mid=(bot+top)/2）         -> 默认推，只报时点不带价
@@ -77,9 +79,9 @@ CFG = dict(
     tf_l3="15m",                # 三级信号：15m 连续收盘确认
     min_gap_pct=0.02,           # 4H 缺口最小宽度回退值（仅当近 avg_days 天一个 FVG 都没有时才用）
     avg_days=365,               # 每品种最小缺口宽度 = 该品种近 N 天（1 年）4H FVG 宽度的算术平均
-    avg_add_pct=0.5,            # v6.1：所有品种均值 + 0.5 个百分点
-    stock_add_pct=0.5,          # v6.1：股票类永续同样 + 0.5 个百分点
-    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（v6.1 起与虚拟币统一 +0.5%）
+    avg_add_pct=0.2,            # v6.2：所有品种均值 + 0.2 个百分点
+    stock_add_pct=0.2,          # v6.2：股票类永续同样 + 0.2 个百分点
+    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（v6.2 起与虚拟币统一 +0.2%）
     fvg_hist_bars=2400,         # 拉 4H 历史根数（1 年 2190 根 + 余量），用于算上面这个均值
     max_age_bars=90,            # 缺口最多跟踪 90 根 4H
     near_far_pct=0.02,          # [v5.7 废弃] 原「远端 2%」L2 门槛，保留仅为兼容旧引用，不再参与命中
@@ -92,7 +94,7 @@ CFG = dict(
     # ---- v6.0 精华过滤（历代正收益因子：4H SMA200 趋势同向 + 只做多 + 杠杆 4~10x）----
     trend_filter=True,          # 4H 趋势过滤：信号确认时最近已收盘 4H 收盘价须在 SMA200 上方（做多）
     trend_ma=200,               # 趋势均线根数（4H）
-    long_only=False,            # v6.1：多空双向都做（做空仍需 4H 趋势同向：收盘 < SMA200）
+    long_only=False,            # v6.2：多空双向都做（做空仍需 4H 趋势同向：收盘 < SMA200）
     lev_min=4,                  # 杠杆下限：5% ÷ 止损距离 取整后 <4x 的信号过滤
     lev_max=10,                 # 杠杆上限：>10x 的信号过滤
     capital=1000.0,             # 账户本金（U），用于算杠杆和仓位
@@ -278,7 +280,7 @@ def get_hist(sym, tf, limit, force=None):
     key = (sym, tf)
     cached = _HIST_CACHE.get(key)
     if cached is not None and len(cached) >= min(limit, 200):
-        tail = fetch(sym, tf, 60)
+        tail = fetch(sym, tf, 60, force=force)
         if tail is not None and len(tail) > 0:
             src0 = cached.attrs.get("source")
             src1 = tail.attrs.get("source")
@@ -363,11 +365,11 @@ def gap_mean_pct(df4, days=365):
 
 
 def add_pct_for(sym, cfg):
-    """该品种的加点：股票类永续 stock_add_pct（0.5），其余（虚拟币等）avg_add_pct（0.5）。"""
+    """该品种的加点：股票类永续 stock_add_pct（0.2），其余（虚拟币等）avg_add_pct（0.2）。"""
     stocks = [x.upper() for x in cfg.get("stock_symbols", [])]
     if sym and sym.upper() in stocks:
-        return cfg.get("stock_add_pct", 0.5)
-    return cfg.get("avg_add_pct", 0.5)
+        return cfg.get("stock_add_pct", 0.2)
+    return cfg.get("avg_add_pct", 0.2)
 
 
 def symbol_min_gap(df4, cfg, sym=None):
@@ -561,7 +563,7 @@ def _prune_l2(st, keep_days=3):
     return dropped
 
 
-STATE_VERSION = "v6.1"      # 与旧版本 state 区分；不一致就自动重新归档，避免旧缺口被当成新信号重推
+STATE_VERSION = "v6.2-r2"      # 与旧版本 state 区分；不一致就自动重新归档，避免旧缺口被当成新信号重推
 
 
 def load_state():
@@ -664,7 +666,7 @@ def scan_once(cfg, st):
             log(f"{sym} 数据拉取失败"); continue
         ok_syms.append(sym)
 
-        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.1 统一 0.5）
+        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.2 统一 0.2）
         min_pct, med = symbol_min_gap(d4, cfg, sym)
         _log_min_pct(sym, med, min_pct, cfg)
 
@@ -678,7 +680,7 @@ def scan_once(cfg, st):
             sgn = 1 if f["kind"] == "bullish" else -1
             direction = "做多" if f["kind"] == "bullish" else "做空"
             kind_txt = "上涨缺口" if f["kind"] == "bullish" else "下跌缺口"
-            # v6.0 只做多开关：默认 v6.1 双向（long_only=False），仅开关打开时跳过空头缺口
+            # 只做多开关：默认 v6.2 双向（long_only=False），仅开关打开时跳过空头缺口
             if cfg.get("long_only", False) and sgn < 0:
                 continue
 
@@ -822,7 +824,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v6.1\n> 4H 缺口(≥近1年均值+统一+0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v6.2\n> 4H 缺口(≥近1年均值+统一+0.2%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -837,7 +839,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v6.1 启动（4H缺口≥近1年均值+统一+0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v6.2 启动（4H缺口≥近1年均值+统一+0.2% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"
