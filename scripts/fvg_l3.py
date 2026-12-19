@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v6.2（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v6.1（可移植版，逻辑与用户实盘一致）
 =====================================================
-v6.2（2026-12-19）：v6.1 多空双向基础把缺口加点统一降到 +0.2%（原 +0.5%），扩大机会池。其余不变：4H SMA200 趋势同向、杠杆过滤 4~10x、止盈 RR 1:3。
+v6.1（2026-12-19，本次实盘口径）：v6.0 精华版（4H SMA200 趋势同向 + 只做多 + 杠杆 4~10x + RR 1:3 + 统一加点 +0.5%）
+基础上恢复空头（long_only=False），做空要求 4H 收盘 < SMA200 顺势。缺口加点统一 +0.5 个百分点。
+v6.2 曾把加点降到 +0.2%，实盘已放弃（机会变多、期望变差）。
 v5.8（2026-12-19）：① 盈亏比 RR 1:1.5 -> 1:2.5；② 标的扩到 9 个：原 6 个 + SOLUSDT / XRPUSDT / BNBUSDT；
 ③ 新增 BLACKLIST 永久黑名单（DOGEUSDT），每月更新标的时自动剔除。实盘与回测同步。
 v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
@@ -11,8 +13,7 @@ v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中�
 v5.6（2026-12-19）：L3 四连判断在首根 s=0 时不再误取 c[-1]（最新一根），与回测引擎 v5.6 对齐；
 止损窗口兜底与实盘一致；策略参数（止损 L1→首次L2、RR1.5、缺口阈值、5% 杠杆）不变。全程只用已收盘 K 线。
 4H 三根 K 线留下缺口，宽度 >= 该品种「近 365 天（1 年）4H FVG 平均宽度 + 加点」-> 才跟踪
-加点：虚拟币永续 +0.5 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.5 个百分点
-有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
+加点：虚拟币永续 +0.5 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.5 个百分点有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
 
 L1  价格回到缺口区间                                     -> 内部记录，不推送
 L2  价格至少回踩缺口一半（中点 mid=(bot+top)/2）         -> 默认推，只报时点不带价
@@ -76,9 +77,9 @@ CFG = dict(
     tf_l3="15m",                # 三级信号：15m 连续收盘确认
     min_gap_pct=0.02,           # 4H 缺口最小宽度回退值（仅当近 avg_days 天一个 FVG 都没有时才用）
     avg_days=365,               # 每品种最小缺口宽度 = 该品种近 N 天（1 年）4H FVG 宽度的算术平均
-    avg_add_pct=0.2,            # v6.2：所有品种均值 + 0.2 个百分点（原 +0.5%）
-    stock_add_pct=0.2,          # v6.2：股票类永续同样 + 0.2 个百分点
-    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（v6.2 起与虚拟币统一 +0.2%）
+    avg_add_pct=0.5,            # v6.1：所有品种均值 + 0.5 个百分点
+    stock_add_pct=0.5,          # v6.1：股票类永续同样 + 0.5 个百分点
+    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（v6.1 起与虚拟币统一 +0.5%）
     fvg_hist_bars=2400,         # 拉 4H 历史根数（1 年 2190 根 + 余量），用于算上面这个均值
     max_age_bars=90,            # 缺口最多跟踪 90 根 4H
     near_far_pct=0.02,          # [v5.7 废弃] 原「远端 2%」L2 门槛，保留仅为兼容旧引用，不再参与命中
@@ -202,7 +203,9 @@ def fetch(symbol, tf, limit=500, retries=2, end_time=None, force=None):
                 df["dt"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert(CST)
                 for c in ["open","high","low","close","volume"]:
                     df[c] = df[c].astype(float)
-                _d = df[["dt","open","high","low","close","volume"]].set_index("dt").iloc[:-1]
+                _d = df[["dt","open","high","low","close","volume"]].set_index("dt")
+                if end_time is None:   # 只有“取最新”那一次末根才是未收盘K线；翻页取历史时末根已收盘，必须保留
+                    _d = _d.iloc[:-1]
                 if len(_d) > 0:
                     got, ok_idx = _d, idx
                     break
@@ -251,7 +254,9 @@ def fetch_gate(symbol, tf, limit=500, retries=3, end_time=None):
             for c in ["open", "high", "low", "close", "volume"]:
                 df[c] = df[c].astype(float)
             df = df.sort_values("dt")
-            out = df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt").iloc[:-1]
+            out = df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt")
+            if end_time is None:
+                out = out.iloc[:-1]
             if len(out) == 0:
                 continue
             out.attrs["source"] = "gate"
@@ -267,7 +272,12 @@ def fetch_hist(symbol, tf, limit, force=None):
     parts, got, end, src = [], 0, None, force
     while got < limit:
         n = min(1000, limit - got)
-        d = fetch(symbol, tf, n, end_time=end, force=src)
+        d = None
+        for _try in range(3):          # 单页抖动重试，避免 2400 根历史因一次网络抖动整体作废
+            d = fetch(symbol, tf, n, end_time=end, force=src)
+            if d is not None and len(d) > 0:
+                break
+            time.sleep(1 + _try)
         if d is None or len(d) == 0:
             if parts:
                 return None          # 翻页中途失败就整轮作废，交给上层整体切源重取
@@ -322,11 +332,11 @@ def gap_mean_pct(df4, days=365):
 
 
 def add_pct_for(sym, cfg):
-    """该品种的加点：股票类永续 stock_add_pct（0.2），其余（虚拟币等）avg_add_pct（0.2）。"""
+    """该品种的加点：股票类永续 stock_add_pct（0.5），其余（虚拟币等）avg_add_pct（0.5）。"""
     stocks = [x.upper() for x in cfg.get("stock_symbols", [])]
     if sym and sym.upper() in stocks:
-        return cfg.get("stock_add_pct", 0.2)
-    return cfg.get("avg_add_pct", 0.2)
+        return cfg.get("stock_add_pct", 0.5)
+    return cfg.get("avg_add_pct", 0.5)
 
 
 def symbol_min_gap(df4, cfg, sym=None):
@@ -520,13 +530,17 @@ def _prune_l2(st, keep_days=3):
     return dropped
 
 
+STATE_VERSION = "v6.1"      # 与旧版本 state 区分；不一致就自动重新归档，避免旧缺口被当成新信号重推
+
+
 def load_state():
-    st = {"pushed": [], "pushed_l1": [], "pushed_l2": []}
+    st = {"pushed": [], "pushed_l1": [], "pushed_l2": [], "version": ""}
     if os.path.exists(CFG["state_file"]):
         try:
             old = json.load(open(CFG["state_file"], encoding="utf-8"))
-            for key in st:
+            for key in ("pushed", "pushed_l1", "pushed_l2"):
                 st[key] = old.get(key, [])
+            st["version"] = old.get("version", "")
         except Exception:
             pass
     n = _prune_l2(st)
@@ -537,6 +551,33 @@ def load_state():
 
 def save_state(st):
     json.dump(st, open(CFG["state_file"], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def init_state(cfg):
+    """全新归档：把当前窗口内所有合格缺口的三级都记为已推，之后只推新信号。"""
+    st = {"pushed": [], "pushed_l1": [], "pushed_l2": [], "version": STATE_VERSION}
+    n, failed = 0, []
+    for sym in cfg["symbols"]:
+        d4 = fetch_hist(sym, cfg["tf_fvg"], limit=cfg.get("fvg_hist_bars", 2400))
+        if d4 is None:
+            failed.append(sym)
+            log(f"{sym} 初始化取数失败，跳过（该品种旧缺口可能被当成新信号）")
+            continue
+        min_pct, med = symbol_min_gap(d4, cfg, sym)
+        days = cfg.get("avg_days", 365)
+        if med is None:
+            log(f"{sym} 近{days}天无 FVG 样本，用回退值 {min_pct*100:.2f}%")
+        else:
+            log(f"{sym} 最小缺口宽度 {min_pct*100:.2f}%（近{days}天均值 {med:.2f}% + {add_pct_for(sym, cfg):g}%）")
+        for f in eligible_fvgs(d4, cfg, sym):
+            base = key_of(sym, f)
+            for lst, sfx in (("pushed", ""), ("pushed_l1", "|L1"), ("pushed_l2", "|L2")):
+                st[lst].append(base + sfx)
+            n += 1
+    save_state(st)
+    log(f"初始化完成：归档 {n} 个缺口（三级都归档），state 版本={STATE_VERSION}"
+        + (f"，失败品种 {','.join(failed)}" if failed else "") + "，之后只推新信号")
+    return st
 
 
 def key_of(sym, fvg):
@@ -577,7 +618,10 @@ def scan_once(cfg, st):
                 continue
             _src = d4.attrs.get("source") or "binance"
             d5 = fetch(sym, cfg["tf_l1"], limit=1500, force=_src)
-            d15 = fetch(sym, cfg["tf_l3"], limit=600, force=_src)
+            # 修复：15m 窗口必须覆盖缺口最大跟踪期（max_age_bars 90 根 4H = 15 天 = 1440 根 15m）。
+            # 原来只取 600 根（6.25 天），导致出生超过 6 天的缺口在窗口里看不到 L1/回踩，
+            # 会被判成「没有二级信号」，静默丢单，且止损区间被截断、比回测更紧。
+            d15 = fetch(sym, cfg["tf_l3"], limit=1500, force=_src)
             if d5 is not None and d15 is not None:
                 break
             d4 = d5 = d15 = None
@@ -588,13 +632,17 @@ def scan_once(cfg, st):
             log(f"{sym} 数据拉取失败"); continue
         ok_syms.append(sym)
 
-        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.2 统一 0.2）
+        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.1 统一 0.5）
         min_pct, med = symbol_min_gap(d4, cfg, sym)
         _log_min_pct(sym, med, min_pct, cfg)
 
         for f in eligible_fvgs(d4, cfg, sym):
             if len(d4)-1-f["i"] > cfg["max_age_bars"]: continue
             base = key_of(sym, f)
+            # 修复：已归档（初始化归档 / 已失效 / 已推过 L3）的缺口，二级也不能再推。
+            # 原来二级只查 "base|L2|时间" 事件键，初始化写的 "base|L2" 标记拦不住它，旧缺口会漏推。
+            if base in st["pushed"]:
+                continue
             sgn = 1 if f["kind"] == "bullish" else -1
             direction = "做多" if f["kind"] == "bullish" else "做空"
             kind_txt = "上涨缺口" if f["kind"] == "bullish" else "下跌缺口"
@@ -627,7 +675,7 @@ def scan_once(cfg, st):
 
             # ================= 二级信号：回踩缺口一半（中点）（每一回只报第一次）=================
             if cfg["notify_l2"]:
-                mid_price = (f["bottom"] + f["top"]) / 2
+                mid_price = f["bottom"] + (f["top"] - f["bottom"]) * cfg.get("l2_retrace_ratio", 0.5)
                 for ev in lv.get("l2_events", []):
                     key2 = f"{base}|L2|{ev['time'].isoformat()}"
                     if key2 in st["pushed_l2"]: continue
@@ -724,7 +772,9 @@ def scan_once(cfg, st):
         _FAIL_ROUNDS = 0
 
     for key in ("pushed", "pushed_l1", "pushed_l2"):
-        st[key] = st[key][-500:]
+        # 修复：9 个品种各约 300 个历史缺口，500 条上限会把先扫的品种(BTC/ETH…)归档键挤掉，
+        # 切换后它们的旧缺口会被当成新信号重推。放宽到 20000 条。
+        st[key] = st[key][-20000:]
     save_state(st)
     return new
 
@@ -740,27 +790,11 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v6.2\n> 4H 缺口(≥近1年均值+统一+0.2%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v6.1\n> 4H 缺口(≥近1年均值+统一+0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
-        st = {"pushed": [], "pushed_l1": [], "pushed_l2": []}
-        n = 0
-        for sym in CFG["symbols"]:
-            d4 = fetch_hist(sym, CFG["tf_fvg"], limit=CFG.get("fvg_hist_bars", 2400))
-            if d4 is None: continue
-            min_pct, med = symbol_min_gap(d4, CFG, sym)
-            if med is None:
-                log(f"{sym} 近{CFG.get('avg_days',365)}天无 FVG 样本，用回退值 {min_pct*100:.2f}%")
-            else:
-                log(f"{sym} 最小缺口宽度 {min_pct*100:.2f}%（近{CFG.get('avg_days',365)}天均值 {med:.2f}% + {add_pct_for(sym, CFG):g}%）")
-            for f in eligible_fvgs(d4, CFG, sym):
-                base = key_of(sym, f)
-                for lst, sfx in (("pushed", ""), ("pushed_l1", "|L1"), ("pushed_l2", "|L2")):
-                    st[lst].append(base + sfx)
-                n += 1
-        save_state(st)
-        log(f"初始化完成：归档 {n} 个缺口（三个级别都归档），之后只推新信号")
+        init_state(CFG)
         sys.exit(0)
 
     if mode == "once":
@@ -771,12 +805,15 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v6.2 启动（4H缺口≥近1年均值+统一+0.2% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v6.1 启动（4H缺口≥近1年均值+统一+0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"
                 "配置方法见 SKILL.md 或 references/operations.md")
         st = load_state()
+        if st.get("version") != STATE_VERSION:
+            log(f"state 版本={st.get('version') or '未知'}，与脚本 {STATE_VERSION} 不一致 -> 自动重新归档历史缺口")
+            st = init_state(CFG)
         while True:
             try:
                 n = scan_once(CFG, st)
