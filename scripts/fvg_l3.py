@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v5.7（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v5.8（可移植版，逻辑与用户实盘一致）
 =====================================================
+v5.8（2026-12-19）：① 盈亏比 RR 1:1.5 -> 1:2.5；② 标的扩到 9 个：原 6 个 + SOLUSDT / XRPUSDT / BNBUSDT；
+③ 新增 BLACKLIST 永久黑名单（DOGEUSDT），每月更新标的时自动剔除。实盘与回测同步。
 v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
 （多头 15m low<=mid / 空头 high>=mid），替代原「远端 2% 以内」；② L3 只推缺口右根 4H 收盘确认
 （born+4h）之后新形成的信号，确认前已形成的旧 L3 不再回溯补推。止损窗口仍为 L1→首次 L2 极值影线外 0.2%。
@@ -24,7 +26,7 @@ L3  二级信号之后，15m 连续 consec_bars（4）根收盘同向     -> 第
       做多 = 该区间最低价 ×(1-0.2%)；做空 = 该区间最高价 ×(1+0.2%)。
       L1 后无 L2、或 L2 后无 L3 都直接弃掉，不产生信号。
 杠杆：risk_pct(5%) ÷ |挂单价-止损价|/挂单价，取整，1~20 倍封顶（杠杆只由止损距离决定，与盈亏比无关）
-盈亏比：1:1.5（v5.5；1:2/1:3 回测对比见 references/backtest-history.md）
+盈亏比：1:2.5（v5.8；1:1.5/2/2.5/3 回测对比见 references/backtest-history.md）
 
 路径：所有文件相对本脚本所在目录（可移植），也可用环境变量覆盖：
   FVG_ROOT      项目根目录，默认 = 本脚本所在目录
@@ -63,9 +65,11 @@ _load_dotenv()
 WEBHOOK = os.environ.get("FVG_WEBHOOK", "")
 
 CFG = dict(
-    symbols=["BTCUSDT", "ETHUSDT", "XAUUSDT", "XAGUSDT",
-             "SKHYNIXUSDT", "SPCXUSDT"],  # 用户 2026-12-14 指定的 6 个；SOL/BNB 已移出。
-                                          # SKHYNIX/SPCX 是股票类永续，无历史数据、未回测
+    # 每月更新标的：只在 symbols 里增删，并把不做的品种放进 blacklist，黑名单优先、永不加入
+    symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
+             "XAUUSDT", "XAGUSDT", "SKHYNIXUSDT", "SPCXUSDT"],  # v5.8：9 个（原 6 + SOL/XRP/BNB）
+    blacklist=["DOGEUSDT"],     # v5.8：永久拉黑；每月更新 symbols 前自动剔除黑名单品种
+    # SKHYNIX/SPCX 是股票类永续
     tf_fvg="4h",
     tf_l1="5m",                 # 一级信号：5m 回到缺口区域
     tf_l3="15m",                # 三级信号：15m 连续收盘确认
@@ -82,7 +86,7 @@ CFG = dict(
     l2_to_l3_max_bars=32,       # 二级到三级最多等 32 根 15m（8小时）
     max_signal_age_bars=8,      # 信号必须在最近 8 根 15m 内
     stop_buffer=0.002,          # 止损：L1→首次L2 区间极值影线（多=最低 low / 空=最高 high）外 0.2%
-    rr=1.5,                     # 止盈盈亏比 1:1.5（v5.5；1:1.5/2/3 回测对比见 backtest-history）
+    rr=2.5,                     # 止盈盈亏比 1:2.5（v5.8；1:1.5/2/2.5/3 回测对比见 backtest-history）
     capital=1000.0,             # 账户本金（U），用于算杠杆和仓位
     risk_pct=0.05,              # 单笔愿意亏本金的比例
     max_leverage=20,            # 杠杆上限，超过就截断
@@ -100,6 +104,8 @@ CFG = dict(
     state_file=os.path.join(ROOT, "signals_v4_state.json"),
     log_file=os.path.join(ROOT, "logs", "fvg_v4.log"),
 )
+# v5.8：黑名单优先，任何情况下都不盯（每月更新 symbols 后自动剔除）
+CFG["symbols"] = [s for s in CFG["symbols"] if s not in set(CFG.get("blacklist", []))]
 os.makedirs(os.path.dirname(CFG["log_file"]), exist_ok=True)
 
 
@@ -640,7 +646,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v5.7\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v5.8\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -671,7 +677,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v5.7 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v5.8 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"

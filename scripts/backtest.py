@@ -35,13 +35,17 @@ sys.path.insert(0, HERE)
 import fvg_l3 as M
 import pandas as pd, numpy as np, requests
 
-SYMS = ["BTCUSDT", "ETHUSDT", "XAUUSDT", "XAGUSDT", "SKHYNIXUSDT", "SPCXUSDT"]
-NAMES = {"BTCUSDT": "BTC", "ETHUSDT": "ETH", "XAUUSDT": "黄金", "XAGUSDT": "白银",
-         "SKHYNIXUSDT": "SK海力士", "SPCXUSDT": "SpaceX"}
+SYMS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
+        "XAUUSDT", "XAGUSDT", "SKHYNIXUSDT", "SPCXUSDT"]   # v5.8：9 个（原 6 + SOL/XRP/BNB）
+BLACKLIST = {"DOGEUSDT"}    # v5.8：永久黑名单；每月更新 SYMS 时自动剔除
+SYMS = [s for s in SYMS if s not in BLACKLIST]
+NAMES = {"BTCUSDT": "BTC", "ETHUSDT": "ETH", "SOLUSDT": "SOL", "XRPUSDT": "XRP", "BNBUSDT": "BNB",
+         "XAUUSDT": "黄金", "XAGUSDT": "白银",
+         "SKHYNIXUSDT": "SK海力士", "SPCXUSDT": "SpaceX", "DOGEUSDT": "DOGE"}
 DATA = os.path.join(HERE, "data", "bt_cache")
 os.makedirs(DATA, exist_ok=True)
 
-K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 1.5   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点
+K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 2.5   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点；v5.8 RR=2.5
 RETRACE = 0.5   # v5.7：L2 回踩缺口比例，0.5=中点（替代原 NEAR 远端 2%）
 STOP_BUF, MAX_WAIT, WAIT_BARS, MAX_HOLD = 0.002, 32, 32, 480
 AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 1.0, 90
@@ -77,6 +81,7 @@ if __name__ == "__main__":
     STOP_MODE = _a.stop_mode
     if _a.symbols:
         SYMS = [s.strip().upper() for s in _a.symbols.split(",") if s.strip()]
+        SYMS = [s for s in SYMS if s not in BLACKLIST]
         for s in SYMS:
             NAMES.setdefault(s, s)
 
@@ -355,7 +360,7 @@ def run_symbol(sym, cap0=CAP0):
             m = min(N, f_idx + MAX_HOLD) - 1
             exit_p, reason = C[m], "超时"
         cand.append(dict(f_idx=f_idx, exit_idx=m, sgn=sgn, fill=fill, exit_p=exit_p,
-                         reason=reason, dist=dist))
+                         reason=reason, dist=dist, stop=stop, limit=limit))
 
     # ---- 按成交时间串行：同品种同一时间最多一笔，上一笔未平则新信号弃单（不资金复用）----
     cand.sort(key=lambda x: x["f_idx"])
@@ -367,6 +372,7 @@ def run_symbol(sym, cap0=CAP0):
     for c in cand:
         f_idx, exit_idx, sgn, fill, exit_p, reason, dist = (
             c["f_idx"], c["exit_idx"], c["sgn"], c["fill"], c["exit_p"], c["reason"], c["dist"])
+        stop = c.get("stop")
         if f_idx < busy_until:
             overlap_skip += 1
             continue
@@ -391,12 +397,13 @@ def run_symbol(sym, cap0=CAP0):
         eq_curve.append(eq)
         realized_curve.append(eq)
         busy_until = exit_idx
-        rows.append(dict(t=Tn[f_idx], pnl=pnl, lev=lev, reason=reason, eq=eq, dist=dist))
+        rows.append(dict(t=Tn[f_idx], exit_t=Tn[exit_idx], sgn=sgn, fill=fill, stop=stop, exit_p=exit_p,
+                         pnl=pnl, lev=lev, reason=reason, eq=eq, dist=dist))
 
     if not rows:
         return dict(sym=sym, start=d4.index[0], end=d4.index[-1], sigs=len(sigs), filled=0,
                     unfilled=unfilled, overlap=overlap_skip, eq=cap0, ret=0.0, dd=0.0, dd_real=0.0,
-                    win=0.0, stop=0, tp=0, to=0, lev=0)
+                    win=0.0, stop=0, tp=0, to=0, lev=0, trades=pd.DataFrame())
     df = pd.DataFrame(rows)
     curve = pd.Series(eq_curve)
     dd = ((curve - curve.cummax()) / curve.cummax()).min() * 100
@@ -408,11 +415,11 @@ def run_symbol(sym, cap0=CAP0):
                 win=(df["pnl"] > 0).mean() * 100, stop=(df["reason"] == "止损").sum(),
                 tp=(df["reason"] == "止盈").sum(), to=(df["reason"] == "超时").sum(),
                 lev=df["lev"].mean(), maxlev=df["lev"].max(), worst=df["pnl"].min(),
-                monthly=len(df) / max(1, (d4.index[-1] - d4.index[0]).days) * 30)
+                monthly=len(df) / max(1, (d4.index[-1] - d4.index[0]).days) * 30, trades=df)
 
 
 if __name__ == "__main__":
-    print(f"[v5.7 中点L2+确认后L3] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　L2=回踩缺口{RETRACE*100:.0f}%中点　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
+    print(f"[v5.8 9品种 RR1:{RR:g}] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　L2=回踩缺口{RETRACE*100:.0f}%中点　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
     print()
     res = []
     for s in SYMS:
