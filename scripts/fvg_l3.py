@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v5.6（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v5.7（可移植版，逻辑与用户实盘一致）
 =====================================================
+v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
+（多头 15m low<=mid / 空头 high>=mid），替代原「远端 2% 以内」；② L3 只推缺口右根 4H 收盘确认
+（born+4h）之后新形成的信号，确认前已形成的旧 L3 不再回溯补推。止损窗口仍为 L1→首次 L2 极值影线外 0.2%。
 v5.6（2026-12-19）：L3 四连判断在首根 s=0 时不再误取 c[-1]（最新一根），与回测引擎 v5.6 对齐；
 止损窗口兜底与实盘一致；策略参数（止损 L1→首次L2、RR1.5、缺口阈值、5% 杠杆）不变。全程只用已收盘 K 线。
 4H 三根 K 线留下缺口，宽度 >= 该品种「近 365 天（1 年）4H FVG 平均宽度 + 加点」-> 才跟踪
@@ -9,11 +12,12 @@ v5.6（2026-12-19）：L3 四连判断在首根 s=0 时不再误取 c[-1]（最�
 有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
 
 L1  价格回到缺口区间                                     -> 内部记录，不推送
-L2  价格贴近缺口远端 near_far_pct（2%）以内              -> 默认推，只报时点不带价
-L3  二级信号之后，15m 连续 consec_bars（4）根收盘同向     -> 第 4 根收盘时推送挂单价/止损价/杠杆
+L2  价格至少回踩缺口一半（中点 mid=(bot+top)/2）         -> 默认推，只报时点不带价
+L3  二级信号之后，15m 连续 consec_bars（4）根收盘同向     -> 第 4 根收盘时推送挂单价/止损价/杠杆；
+      仅推缺口右根 4H 收盘确认（born+4h）之后新形成的 L3，确认前旧信号不回溯补推
 
-做多：上涨缺口（bullish），回落到下沿 2% 内，L2 之后 15m 连出 4 根收盘抬高
-做空：下跌缺口（bearish），镜像
+做多：上涨缺口（bullish），回踩至缺口中点或更深（15m low<=mid），L2 之后 15m 连出 4 根收盘抬高
+做空：下跌缺口（bearish），镜像（15m high>=mid）
 
 入场：挂单价 = 第 4 根 15m 的低点（多）/高点（空），等回踩成交，不追市价
 止损（v5.5）：一级(L1)→首次二级(L2) 之间的 15m 极值影线外 stop_buffer（0.2%）
@@ -72,7 +76,8 @@ CFG = dict(
     stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（其余都按虚拟币永续 +1.0%）
     fvg_hist_bars=2400,         # 拉 4H 历史根数（1 年 2190 根 + 余量），用于算上面这个均值
     max_age_bars=90,            # 缺口最多跟踪 90 根 4H
-    near_far_pct=0.02,          # 价格到达缺口远端 2% 以内 -> 二级信号
+    near_far_pct=0.02,          # [v5.7 废弃] 原「远端 2%」L2 门槛，保留仅为兼容旧引用，不再参与命中
+    l2_retrace_ratio=0.5,       # v5.7：L2 回踩缺口比例，0.5=缺口一半（中点 mid=(bot+top)/2）；多头 low<=mid / 空头 high>=mid
     consec_bars=4,              # 连续 4 根收盘价（回测最优，K=3 只有 49% 正收益）
     l2_to_l3_max_bars=32,       # 二级到三级最多等 32 根 15m（8小时）
     max_signal_age_bars=8,      # 信号必须在最近 8 根 15m 内
@@ -86,7 +91,7 @@ CFG = dict(
     # ---------- 推送开关 ----------
     notify_enabled=True,        # 总开关，False 则一条都不推（仍写日志）
     notify_l1=False,            # 一级信号（5m 价格回到缺口区间）：默认不推
-    notify_l2=True,             # 二级信号（15m 到缺口远端 2% 以内）：默认推
+    notify_l2=True,             # 二级信号（15m 回踩缺口一半/中点）：默认推
     notify_l3=True,             # 三级信号（15m 连续 N 根同向收盘）：默认推
     l1_fresh_bars=3,            # 一级信号只推最近 3 根 5m（15分钟）内新发生的，更早的只记录
     l2_fresh_bars=2,            # 二级信号只推最近 2 根 15m（30分钟）内新发生的，更早的只记录
@@ -328,7 +333,7 @@ def check_levels(df5, df15, fvg, cfg):
     """
     返回各级信号"首次发生"的时点：
       l1_time / l1_rows_from_end / l1_close : 5m 首次回到缺口区间
-      l2_time / l2_rows_from_end / l2_price : 15m 首次走到缺口远端 near_far_pct 以内
+      l2_time / l2_rows_from_end / l2_price : 15m 首次回踩缺口一半（中点 l2_retrace_ratio）
       l3 : 三级信号（含挂单价/止损位所需数据），没有则 None
     """
     top, bot, kind = fvg["top"], fvg["bottom"], fvg["kind"]
@@ -345,24 +350,27 @@ def check_levels(df5, df15, fvg, cfg):
                 res.update(l1_time=sub5.index[j], l1_rows_from_end=n5 - 1 - j, l1_close=c5[j])
                 break
 
-    # ---- L2 / L3：15m ----
-    sub = df15[df15.index > fvg["born"]]
+    # ---- L2 / L3：15m（v5.7：缺口右根 4H 收盘 born+4h 确认后才开始找，确认前的 15m 不参与，与回测一致）----
+    confirm_time = fvg["born"] + pd.Timedelta(hours=4)
+    sub = df15[df15.index >= confirm_time]
     if len(sub) < cfg["consec_bars"] + 1: return res
     h = sub["high"].values; l = sub["low"].values; c = sub["close"].values
     n = len(sub); k = cfg["consec_bars"]
 
-    # ---- L2：价格先回到缺口区（L1），之后再靠近远端 near_far_pct 以内，只记这一回的第一次 ----
-    thr = bot * (1 + cfg["near_far_pct"]) if kind == "bullish" else top * (1 - cfg["near_far_pct"])
+    # ---- L2（v5.7）：价格先回到缺口区（L1），之后至少回踩缺口一半（中点）才算，只记这一回的第一次 ----
+    # 多头门槛 mid=(bot+top)/2，15m low<=mid；空头镜像 high>=mid。原 near_far_pct 远端 2% 已废弃。
+    retrace = cfg.get("l2_retrace_ratio", 0.5)
+    mid = bot + (top - bot) * retrace
     sep = cfg.get("l2_visit_gap_bars", 8)
     in_zone = (l <= top) & (h >= bot)
     zone_idx = int(np.argmax(in_zone)) if in_zone.any() else n   # 首次回到缺口区的 15m 序号
     hits = []
     last_j = -10 ** 9
     for j in range(zone_idx, n):
-        hit = (l[j] <= thr) if kind == "bullish" else (h[j] >= thr)
+        hit = (l[j] <= mid) if kind == "bullish" else (h[j] >= mid)
         if not hit: continue
         if j - last_j > sep:                      # 隔开 sep 根以上算新的一回
-            hits.append(dict(time=sub.index[j], price=c[j], rows_from_end=n - 1 - j, idx=j))
+            hits.append(dict(time=sub.index[j], price=c[j], rows_from_end=n - 1 - j, idx=j, mid=float(mid)))
         last_j = j
     res["l2_events"] = hits
     if hits:
@@ -525,26 +533,26 @@ def scan_once(cfg, st):
                            f"**{direction}（{kind_txt}）· 价格已回到缺口区间**\n"
                            f"> 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）\n"
                            f"> 回区时间：`{lv['l1_time']:%m-%d %H:%M}`　当时价 `{lv['l1_close']:,.4f}`\n"
-                           f"> 一级只是回到缺口，还没到远端，先不给挂单价")
+                           f"> 一级只是回到缺口，还没到缺口一半（中点），先不给挂单价")
                     log(f"{sym} L1 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f}")
                     if cfg["notify_enabled"] and push(msg):
                         st["pushed_l1"].append(base + "|L1"); new += 1
                 else:
                     st["pushed_l1"].append(base + "|L1")   # 发生太久，只记录不补推
 
-            # ================= 二级信号：到缺口远端 2% 以内（每一回只报第一次）=================
+            # ================= 二级信号：回踩缺口一半（中点）（每一回只报第一次）=================
             if cfg["notify_l2"]:
-                far = "下沿" if f["kind"] == "bullish" else "上沿"
+                mid_price = (f["bottom"] + f["top"]) / 2
                 for ev in lv.get("l2_events", []):
                     key2 = f"{base}|L2|{ev['time'].isoformat()}"
                     if key2 in st["pushed_l2"]: continue
                     if ev["rows_from_end"] <= cfg["l2_fresh_bars"]:
                         msg = (f"### 🟡 FVG 二级信号 · {sym}\n"
-                               f"**{direction}（{kind_txt}）· 价格已到缺口远端 {cfg['near_far_pct']*100:g}% 以内**\n"
-                               f"> 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）· 远端{far}\n"
+                               f"**{direction}（{kind_txt}）· 价格已回踩缺口一半（中点 {cfg['l2_retrace_ratio']*100:g}%）**\n"
+                               f"> 缺口 `{f['bottom']:,.4f} ~ {f['top']:,.4f}`（宽 {f['width']:.2f}%）· 中点 `{mid_price:,.4f}`\n"
                                f"> 到达时间：`{ev['time']:%m-%d %H:%M}`　当时价 `{ev['price']:,.4f}`\n"
                                f"> 接下来等 15m 连续 {cfg['consec_bars']} 根同向收盘，出三级信号再给挂单价")
-                        log(f"{sym} L2 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f}")
+                        log(f"{sym} L2 触发 {f['kind']} 缺口 {f['bottom']:.4f}~{f['top']:.4f} 中点{mid_price:.4f}")
                         if cfg["notify_enabled"] and push(msg):
                             st["pushed_l2"].append(key2); new += 1
                     else:
@@ -632,7 +640,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v5.6\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v5.7\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -663,7 +671,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v5.6 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v5.7 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"

@@ -1,10 +1,10 @@
 ﻿# -*- coding: utf-8 -*-
-"""FVG 三级信号 · 回测引擎（可移植版，v5.6 执行修正版）
+"""FVG 三级信号 · 回测引擎（可移植版，v5.7 中点L2+确认后L3）
 口径与实盘一致：
   4H FVG 宽度 >= 该品种近 365 天 4H FVG 宽度均值 + 加点（虚拟币永续 +1.0% / 股票类 SKHYNIX·SPCX +0.5%）（逐缺口时点计算）
   -> 缺口未被 4H 实体收盘穿透远端前有效（最长跟踪 90 根 4H）
-  -> 15m 先回到缺口区、再到远端 2% 以内（L2）
-  -> L2 之后 15m 连续 K=4 根同向收盘（L3，第 4 根收盘触发）
+  -> 15m 先回到缺口区、再至少回踩缺口一半（中点 mid=(bot+top)/2，L2；v5.7 替代原远端 2%）
+  -> L2 之后 15m 连续 K=4 根同向收盘（L3，第 4 根收盘触发）；L3 仅在缺口右根 4H 收盘确认（born+4h）后扫描，确认前旧信号不回溯
   -> 限价单挂第 4 根 15m 的低点（多）/高点（空），等回踩成交（32 根 15m 有效）
   -> 止损（--stop-mode l1l2，v5.5 默认）= L1 首次进缺口 → L2 首次贴远端 之间的极值影线（多=最低 low / 空=最高 high）外扩 0.2%；
      --stop-mode farwick 为 v5.4 旧口径（L1 → L3 第四根之间最贴近远端的影线）-> 止盈 RR（v5.5 默认 1:1.5，可用 --rr 2 / --rr 3 对比）
@@ -17,6 +17,10 @@ v5.6 执行修正（对照 GPT 独立复核，仅修回测执行正确性；杠�
   4. 回撤双口径：主回撤按持仓期 15m 收盘盯市（含浮动盈亏），另保留仅平仓已实现权益的旧口径 dd_real；
   5. 均值预热：4H 数据多取 AVG_DAYS+40 天用于“近一年平均缺口宽度”，窗口早期不再因样本不足回退 2%；
   6. 负索引边界：四连收盘判断在 s=0（无前置 K 线）时不再误取 C[-1]，改为从 s+1 起比较。
+
+v5.7 规则收紧（与实盘 fvg_l3.py 对齐，RR/风险/杠杆不变）：
+  1. L2 门槛由「远端 2% 以内」改为「至少回踩缺口一半（中点）」：多头 15m low<=mid、空头 high>=mid（--retrace 可调，默认 0.5）；
+  2. L3 只在缺口确认（born+4h）之后形成：find_signal 本就从 confirm 起扫描，确认前 15m 不参与，天然满足；实盘 check_levels 另加 sig_close_time>=confirm 下界。
 
 用法：
   python backtest.py                       # 默认最近 365 天、默认 6 品种
@@ -37,7 +41,8 @@ NAMES = {"BTCUSDT": "BTC", "ETHUSDT": "ETH", "XAUUSDT": "黄金", "XAGUSDT": "�
 DATA = os.path.join(HERE, "data", "bt_cache")
 os.makedirs(DATA, exist_ok=True)
 
-K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 1.5
+K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 1.5   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点
+RETRACE = 0.5   # v5.7：L2 回踩缺口比例，0.5=中点（替代原 NEAR 远端 2%）
 STOP_BUF, MAX_WAIT, WAIT_BARS, MAX_HOLD = 0.002, 32, 32, 480
 AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 1.0, 90
 STOCK_ADD_PCT = 0.5
@@ -57,7 +62,8 @@ _ap.add_argument("--days", type=int, default=365)
 _ap.add_argument("--symbols", default="")
 _ap.add_argument("--k", type=int, default=K)
 _ap.add_argument("--min-gap", type=float, default=MIN_GAP)
-_ap.add_argument("--near", type=float, default=NEAR)
+_ap.add_argument("--near", type=float, default=NEAR, help="[v5.7 废弃] 原远端 2% 门槛，已被 --retrace 中点替代，保留仅兼容旧命令")
+_ap.add_argument("--retrace", type=float, default=RETRACE, help="L2 回踩缺口比例，0.5=缺口一半（中点），默认 0.5")
 _ap.add_argument("--rr", type=float, default=RR)
 _ap.add_argument("--risk", type=float, default=RISK)
 _ap.add_argument("--max-lev", type=int, default=MAX_LEV)
@@ -66,7 +72,7 @@ _ap.add_argument("--stop-mode", default=STOP_MODE, choices=["l1l2", "farwick"],
                 help="l1l2=v5.5 L1→L2 极值影线；farwick=v5.4 L1→L3 影线")
 if __name__ == "__main__":
     _a = _ap.parse_args()
-    DAYS, K, MIN_GAP, NEAR, RR = _a.days, _a.k, _a.min_gap, _a.near, _a.rr
+    DAYS, K, MIN_GAP, NEAR, RR, RETRACE = _a.days, _a.k, _a.min_gap, _a.near, _a.rr, _a.retrace
     RISK, MAX_LEV, CAP0 = _a.risk, _a.max_lev, _a.capital
     STOP_MODE = _a.stop_mode
     if _a.symbols:
@@ -239,18 +245,19 @@ def run_symbol(sym, cap0=CAP0):
         end = np.searchsorted(T, np.datetime64(norm(exp)))
         if end <= start + K:
             return None
-        # 先回到缺口区（L1），之后再轮到「贴近远端 2% 以内」（L2）
+        # 先回到缺口区（L1），之后至少回踩缺口一半（中点）才算 L2（v5.7，与实盘对齐）
         touch = (L[start:end] <= top) & (H[start:end] >= bot)
         if not touch.any():
             return None
         zone_at = start + int(np.argmax(touch))
-        near = ((L[start:end] <= bot * (1 + NEAR)) if kind == "bullish"
-                else (H[start:end] >= top * (1 - NEAR)))
+        mid = bot + (top - bot) * RETRACE
+        near = ((L[start:end] <= mid) if kind == "bullish"
+                else (H[start:end] >= mid))
         hit_idx = np.flatnonzero(near) + start
         hit_idx = hit_idx[hit_idx >= zone_at]
         if len(hit_idx) == 0:
             return None
-        h0 = int(hit_idx[0])   # 首次 L2（贴远端）那根 15m，用于 v5.5 的 L1→L2 止损窗口
+        h0 = int(hit_idx[0])   # 首次 L2（回踩中点）那根 15m，用于 v5.5 的 L1→L2 止损窗口
         for j in range(max(start + K - 1, K), end):
             s = j - K + 1
             # v5.6：s=0 时没有前置 K 线，从 s+1 起比较，避免 C[x-1] 误取 C[-1]
@@ -300,7 +307,7 @@ def run_symbol(sym, cap0=CAP0):
         sgn = 1 if f["kind"] == "bullish" else -1
         limit = L[j] if sgn > 0 else H[j]
         if STOP_MODE == "l1l2":
-            # v5.5：止损窗口 = L1 首次进缺口(za) → L2 首次贴远端(h0)，取区间极值影线外扩 STOP_BUF
+            # v5.5：止损窗口 = L1 首次进缺口(za) → L2 首次回踩中点(h0)，取区间极值影线外扩 STOP_BUF
             wick = L[za:h0 + 1].min() if sgn > 0 else H[za:h0 + 1].max()
         else:
             # v5.4：窗口 = L1(za) → L3 第四根(j)，取最贴近远端的影线
@@ -405,7 +412,7 @@ def run_symbol(sym, cap0=CAP0):
 
 
 if __name__ == "__main__":
-    print(f"[v5.6 执行修正] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
+    print(f"[v5.7 中点L2+确认后L3] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　L2=回踩缺口{RETRACE*100:.0f}%中点　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
     print()
     res = []
     for s in SYMS:
