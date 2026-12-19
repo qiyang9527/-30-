@@ -169,8 +169,10 @@ _FAIL_ROUNDS = 0
 _OUTAGE_ON = False
 
 
-def fetch(symbol, tf, limit=500, retries=2, end_time=None):
+def fetch(symbol, tf, limit=500, retries=2, end_time=None, force=None):
     global BINANCE_OK, _USE_PROXY_FIRST, _PREF_FAILS, _BINANCE_DOWN_AT
+    if force == "gate":
+        return fetch_gate(symbol, tf, limit, end_time=end_time)
     # 掉到 Gate 满 1 小时回切试探币安，代理恢复后能自己回来
     if not BINANCE_OK and _BINANCE_DOWN_AT and time.time() - _BINANCE_DOWN_AT > 3600:
         BINANCE_OK = True
@@ -215,10 +217,15 @@ def fetch(symbol, tf, limit=500, retries=2, end_time=None):
                     _USE_PROXY_FIRST = not _USE_PROXY_FIRST
                     _PREF_FAILS = 0
                     log(f"数据源换路：首选连挂 3 次，改为{'走代理' if _USE_PROXY_FIRST else '直连'}")
+            got.attrs["source"] = "binance"
             return got
+        if force == "binance":
+            return None
         BINANCE_OK = False
         _BINANCE_DOWN_AT = time.time()
         log("Binance 直连与代理均失败，已切换到 Gate.io 永续备用源")
+    if force == "binance":
+        return None
     return fetch_gate(symbol, tf, limit, end_time=end_time)
 
 
@@ -244,20 +251,32 @@ def fetch_gate(symbol, tf, limit=500, retries=3, end_time=None):
             for c in ["open", "high", "low", "close", "volume"]:
                 df[c] = df[c].astype(float)
             df = df.sort_values("dt")
-            return df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt").iloc[:-1]
+            out = df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt").iloc[:-1]
+            if len(out) == 0:
+                continue
+            out.attrs["source"] = "gate"
+            return out
         except Exception:
             time.sleep(2)
     return None
 
 
-def fetch_hist(symbol, tf, limit):
-    """取最近 limit 根 K 线；单页上限 1000，超过就按 endTime 往前翻页拼起来（1 年 4H ≈ 2190 根）。"""
-    parts, got, end = [], 0, None
+def fetch_hist(symbol, tf, limit, force=None):
+    """取最近 limit 根 K 线；单页上限 1000，超过就按 endTime 往前翻页拼起来（1 年 4H ≈ 2190 根）。
+    force=binance/gate 时同一轮所有分页强制同一交易所，避免混源。"""
+    parts, got, end, src = [], 0, None, force
     while got < limit:
         n = min(1000, limit - got)
-        d = fetch(symbol, tf, n, end_time=end)
+        d = fetch(symbol, tf, n, end_time=end, force=src)
         if d is None or len(d) == 0:
+            if parts:
+                return None          # 翻页中途失败就整轮作废，交给上层整体切源重取
             break
+        s = d.attrs.get("source")
+        if src is None:
+            src = s
+        elif s != src:
+            return None
         parts.append(d); got += len(d)
         if len(d) < n - 1:      # Binance 会丢掉未收盘的那一根，少 1 根算正常；再少就是翻到头了
             break
@@ -266,7 +285,9 @@ def fetch_hist(symbol, tf, limit):
     if not parts:
         return None
     out = pd.concat(parts).sort_index()
-    return out[~out.index.duplicated(keep="last")]
+    out = out[~out.index.duplicated(keep="last")]
+    out.attrs["source"] = src or "unknown"
+    return out
 
 
 def find_fvgs(df, min_pct):
@@ -310,12 +331,31 @@ def add_pct_for(sym, cfg):
 
 def symbol_min_gap(df4, cfg, sym=None):
     """该品种 4H FVG 的最小宽度（比例）与均值（百分数）。
-    规则：近 avg_days 天 FVG 宽度算术平均 + 加点（虚拟币 +1.0 / 股票类 +0.5 个百分点）；
-    没有样本则回退 min_gap_pct。"""
+    规则：近 avg_days 天 FVG 宽度算术平均 + 加点；无样本回退 min_gap_pct。"""
     avg = gap_mean_pct(df4, cfg.get("avg_days", 365))
     if avg is None:
         return cfg["min_gap_pct"], None
     return (avg + add_pct_for(sym, cfg)) / 100.0, avg
+
+
+def eligible_fvgs(d4, cfg, sym=None):
+    """逐缺口按出生时点往前 avg_days 天的均值 + 加点判定，避免用当前阈值回头改历史缺口。"""
+    raw = find_fvgs(d4, 0.0)
+    if not raw:
+        return []
+    days = cfg.get("avg_days", 365)
+    addp = add_pct_for(sym, cfg)
+    fallback_pct = cfg["min_gap_pct"] * 100
+    born = pd.DatetimeIndex([f["born"] for f in raw])
+    widths = np.array([f["width"] for f in raw], dtype=float)
+    out = []
+    for f in raw:
+        t = f["born"]
+        w = widths[(born >= t - pd.Timedelta(days=days)) & (born <= t)]
+        thr_pct = float(np.mean(w)) + addp if len(w) else fallback_pct
+        if f["width"] >= thr_pct:
+            out.append(f)
+    return out
 
 
 def trend_ok(d4, ts, sgn, cfg):
@@ -371,8 +411,9 @@ def check_levels(df5, df15, fvg, cfg):
     res = dict(l1_time=None, l1_rows_from_end=None, l1_close=None,
                l2_time=None, l2_rows_from_end=None, l2_price=None, l2_events=[], l3=None)
 
-    # ---- L1：5m 首次进入缺口 ----
-    sub5 = df5[df5.index > fvg["born"]]
+    # ---- L1：5m 首次进入缺口（必须在缺口 4H 右根收盘确认之后，避免用未收盘 4H 的临时缺口）----
+    confirm_time = fvg["born"] + pd.Timedelta(hours=4)
+    sub5 = df5[df5.index >= confirm_time]
     if len(sub5) >= 2:
         h5 = sub5["high"].values; l5 = sub5["low"].values; c5 = sub5["close"].values
         n5 = len(sub5)
@@ -382,7 +423,6 @@ def check_levels(df5, df15, fvg, cfg):
                 break
 
     # ---- L2 / L3：15m（v5.7：缺口右根 4H 收盘 born+4h 确认后才开始找，确认前的 15m 不参与，与回测一致）----
-    confirm_time = fvg["born"] + pd.Timedelta(hours=4)
     sub = df15[df15.index >= confirm_time]
     if len(sub) < cfg["consec_bars"] + 1: return res
     h = sub["high"].values; l = sub["low"].values; c = sub["close"].values
@@ -529,9 +569,20 @@ def scan_once(cfg, st):
     new = 0
     ok_syms, bad_syms = [], []
     for sym in cfg["symbols"]:
-        d4 = fetch_hist(sym, cfg["tf_fvg"], limit=cfg.get("fvg_hist_bars", 2400))
-        d5 = fetch(sym, cfg["tf_l1"], limit=1500)
-        d15 = fetch(sym, cfg["tf_l3"], limit=600)
+        # 同一轮 4H/5m/15m 强制同一交易所，翻页失败整轮换 Gate 重取，避免 Binance/Gate 价格混用
+        d4 = d5 = d15 = None
+        for attempt in (None, "gate"):
+            d4 = fetch_hist(sym, cfg["tf_fvg"], limit=cfg.get("fvg_hist_bars", 2400), force=attempt)
+            if d4 is None:
+                continue
+            _src = d4.attrs.get("source") or "binance"
+            d5 = fetch(sym, cfg["tf_l1"], limit=1500, force=_src)
+            d15 = fetch(sym, cfg["tf_l3"], limit=600, force=_src)
+            if d5 is not None and d15 is not None:
+                break
+            d4 = d5 = d15 = None
+            if _src == "gate":
+                break
         if d4 is None or d5 is None or d15 is None:
             bad_syms.append(sym)
             log(f"{sym} 数据拉取失败"); continue
@@ -541,7 +592,7 @@ def scan_once(cfg, st):
         min_pct, med = symbol_min_gap(d4, cfg, sym)
         _log_min_pct(sym, med, min_pct, cfg)
 
-        for f in find_fvgs(d4, min_pct):
+        for f in eligible_fvgs(d4, cfg, sym):
             if len(d4)-1-f["i"] > cfg["max_age_bars"]: continue
             base = key_of(sym, f)
             sgn = 1 if f["kind"] == "bullish" else -1
@@ -580,9 +631,9 @@ def scan_once(cfg, st):
                 for ev in lv.get("l2_events", []):
                     key2 = f"{base}|L2|{ev['time'].isoformat()}"
                     if key2 in st["pushed_l2"]: continue
-                    # v6.0 趋势过滤：L2 只推顺势方向（用最近一根已收盘 4H 判定）
+                    # v6.0 趋势过滤：L2 只推顺势方向（用 L2 当时最近一根已收盘 4H 判定，而不是用当前时间）
                     if cfg.get("trend_filter", True):
-                        _ok_now, _ = trend_ok(d4, d4.index[-1] + pd.Timedelta(hours=4, minutes=1), sgn, cfg)
+                        _ok_now, _ = trend_ok(d4, ev["time"], sgn, cfg)
                         if not _ok_now:
                             st["pushed_l2"].append(key2)   # 逆势不推，只记录
                             continue
@@ -703,7 +754,7 @@ if __name__ == "__main__":
                 log(f"{sym} 近{CFG.get('avg_days',365)}天无 FVG 样本，用回退值 {min_pct*100:.2f}%")
             else:
                 log(f"{sym} 最小缺口宽度 {min_pct*100:.2f}%（近{CFG.get('avg_days',365)}天均值 {med:.2f}% + {add_pct_for(sym, CFG):g}%）")
-            for f in find_fvgs(d4, min_pct):
+            for f in eligible_fvgs(d4, CFG, sym):
                 base = key_of(sym, f)
                 for lst, sfx in (("pushed", ""), ("pushed_l1", "|L1"), ("pushed_l2", "|L2")):
                     st[lst].append(base + sfx)

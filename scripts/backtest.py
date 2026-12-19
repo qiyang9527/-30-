@@ -52,7 +52,7 @@ AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 0.2, 90
 STOCK_ADD_PCT = 0.2
 STOCK_SYMS = {"SKHYNIXUSDT", "SPCXUSDT"}     # 股票类永续：+0.5%；其余（虚拟币等）：+1.0%
 RISK, MAX_LEV = 0.05, 20
-FEE, SLIP = 0.0005, 0.0002
+FEE_MAKER, FEE_TAKER, SLIP = 0.0002, 0.0005, 0.0002  # 挂单0.02% / 吃单0.05% / 止损额外滑点0.02%
 CAP0 = 1000.0
 DAYS = 365
 WARMUP_DAYS = AVG_DAYS + 40                  # 4H 预热天数（近一年均值样本）
@@ -94,37 +94,47 @@ if __name__ == "__main__":
         for s in SYMS:
             NAMES.setdefault(s, s)
 
-NOW = pd.Timestamp.now("UTC").tz_localize(None)
+NOW = pd.Timestamp.now("Asia/Shanghai").tz_localize(None)   # v6.2fix: 统一用北京时间墙钟，和 K 线索引一致
 START = (NOW - pd.Timedelta(days=DAYS)).normalize()
 START_MS = int(START.tz_localize("Asia/Shanghai").timestamp() * 1000)
 
 COLS = ["open_time", "open", "high", "low", "close", "volume", "close_time", "qv", "n", "tb", "tq", "ig"]
 
 
-def _fresh(df):
-    return len(df) > 0 and df.index[-1] >= (NOW - pd.Timedelta(hours=CACHE_FRESH_HOURS))
+def _tf_td(interval):
+    m = re.match(r"^(\d+)([mhd])$", str(interval))
+    if not m:
+        return pd.Timedelta(hours=4)
+    n, u = int(m.group(1)), m.group(2)
+    return pd.Timedelta(minutes=n) if u == "m" else (pd.Timedelta(hours=n) if u == "h" else pd.Timedelta(days=n))
+
+
+def _valid_cache(df, interval, need_start):
+    """缓存完整性校验：起点覆盖（新上线品种允许从上市日开始）、末根接近已收盘最新、中间没有大规模缺失。"""
+    if df is None or len(df) < 10:
+        return False
+    td = _tf_td(interval)
+    if df.index[0] > need_start and df.index[0] > NOW - pd.Timedelta(days=30):
+        return False
+    if df.index[-1] < NOW - 2 * td:
+        return False
+    span = df.index[-1] - df.index[0]
+    expected = int(span / td) + 1
+    return len(df) >= expected * 0.98
 
 
 def _reuse_longer_cache(sym, interval, need_start):
-    """预热复用：若同品种同周期已有更长窗口缓存（如 1825d）且覆盖交易起点、末根新鲜，直接用，不联网。"""
-    best, best_days = None, -1
+    """预热复用：只在缓存完整且覆盖所需起点/最新已收盘时复用，避免半截旧缓存污染。"""
+    best, best_len = None, -1
     for fp in glob.glob(os.path.join(DATA, f"{sym}_{interval}_*d*.csv")):
-        m = re.search(r"_(\d+)d", os.path.basename(fp))
-        if not m:
+        try:
+            df = pd.read_csv(fp, parse_dates=["dt"]).set_index("dt").sort_index()
+        except Exception:
             continue
-        d = int(m.group(1))
-        if d > best_days:
-            best_days, best = d, fp
-    if best is None:
-        return None
-    try:
-        df = pd.read_csv(best, parse_dates=["dt"]).set_index("dt").sort_index()
-    except Exception:
-        return None
-    # 复用只要求覆盖交易起点（允许 5 天容差，缓存末根略旧也可用于历史回测）；不强制 8h 新鲜
-    if df.index[0] <= need_start + pd.Timedelta(days=5):
-        return df
-    return None
+        df = df[~df.index.duplicated(keep="first")]
+        if _valid_cache(df, interval, need_start) and len(df) > best_len:
+            best, best_len = df, len(df)
+    return best
 
 
 def download(sym, interval, warmup_days=0):
@@ -132,24 +142,28 @@ def download(sym, interval, warmup_days=0):
     # warmup_days>0 时文件名带 _w<天数>，表示 4H 预热数据（起点提前，供近一年均值计算）。
     tag = f"_w{warmup_days}" if warmup_days else ""
     path = os.path.join(DATA, f"{sym}_{interval}_{DAYS}d{tag}.csv")
+    need_start = START - pd.Timedelta(days=warmup_days)
     cached_df = None
     if os.path.exists(path):
         try:
             cdf = pd.read_csv(path, parse_dates=["dt"])
             if len(cdf):
                 cached_df = cdf.set_index("dt").sort_index()
-                if cdf["dt"].iloc[-1] >= (NOW - pd.Timedelta(hours=CACHE_FRESH_HOURS)):
+                cached_df = cached_df[~cached_df.index.duplicated(keep="first")]
+                if _valid_cache(cached_df, interval, need_start):
                     return cached_df
         except Exception:
             cached_df = None
-    # 目标缓存缺失/不新鲜：优先复用更长窗口缓存（离线；任意 --days 都可复用 1825d）。
-    # 复用只要求覆盖交易窗口起点 START；warmup 预热仅联网下载时多取，离线复用不强制预热起点
-    # （更早的近一年均值样本若不足，由缺口均值的最小样本回退处理）。
-    long_df = _reuse_longer_cache(sym, interval, START)
+    long_df = _reuse_longer_cache(sym, interval, need_start)
     if long_df is not None:
         return long_df
-    start_ms = int((START - pd.Timedelta(days=warmup_days)).tz_localize("Asia/Shanghai").timestamp() * 1000)
-    out, cur, fail_streak = [], start_ms, 0
+    td = _tf_td(interval)
+    base_df = cached_df if (cached_df is not None and cached_df.index[0] <= need_start) else None
+    if base_df is not None:
+        cur = int((base_df.index[-1] + td).tz_localize("Asia/Shanghai").timestamp() * 1000)
+    else:
+        cur = int(need_start.tz_localize("Asia/Shanghai").timestamp() * 1000)
+    out, fail_streak = [], 0
     for _ in range(200):
         try:
             r = requests.get("https://fapi.binance.com/fapi/v1/klines",
@@ -174,28 +188,37 @@ def download(sym, interval, warmup_days=0):
             break
         time.sleep(0.12)
     if not out:
-        # 网络失败：回退已有旧缓存（历史回测可接受末根略旧），无缓存才放弃
-        if cached_df is not None:
-            print(f"  [warn] {sym} {interval} 下载失败，回退本地缓存（末根 {cached_df.index[-1]}）")
-            return cached_df
+        # 网络失败：回退已有旧缓存，但要提示；无缓存才放弃
+        if base_df is not None:
+            print(f"  [warn] {sym} {interval} 增量下载失败，沿用本地缓存（末根 {base_df.index[-1]}）")
+            return base_df
         return None
     df = pd.DataFrame(out, columns=COLS)
     df["dt"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
     for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
     df = df[["dt", "open", "high", "low", "close", "volume"]].set_index("dt").sort_index()
-    df = df[~df.index.duplicated(keep="first")]
-    df.to_csv(path)
+    if base_df is not None:
+        df = pd.concat([base_df, df])
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    # 关键修复：丢掉未收盘的当前 K 线（close_time = open_time + interval）
+    df = df[df.index + td <= NOW]
+    if not _valid_cache(df, interval, need_start):
+        print(f"  [warn] {sym} {interval} 数据不完整（{len(df)} 根，{df.index[0] if len(df) else None} ~ {df.index[-1] if len(df) else None}），不写入缓存")
+    else:
+        df.to_csv(path)
     return df
 
 
 def download_funding(sym):
-    # 资金费本地缓存（带窗口长度），命中即离线；时间统一转 Asia/Shanghai 墙钟，与 K 线索引对齐
+    # 资金费本地缓存（带窗口长度）；必须覆盖到最近才有资格直接命中，否则重下
     fpath = os.path.join(DATA, f"{sym}_funding_{DAYS}d.csv")
     if os.path.exists(fpath):
         try:
             fdf = pd.read_csv(fpath, parse_dates=["dt"])
-            if len(fdf):
+            first_ok = len(fdf) and (fdf["dt"].min() <= START + pd.Timedelta(days=2) or fdf["dt"].min() <= NOW - pd.Timedelta(days=30))
+            if len(fdf) and first_ok and fdf["dt"].max() >= NOW - pd.Timedelta(days=2):
+                fdf = fdf.sort_values("dt").drop_duplicates("dt", keep="last")
                 return fdf["dt"].values, fdf["fr"].values
         except Exception:
             pass
@@ -224,8 +247,17 @@ def download_funding(sym):
         return np.array([]), np.array([])
     ft = pd.to_datetime([x["fundingTime"] for x in out], unit="ms", utc=True).tz_convert("Asia/Shanghai").tz_localize(None).values
     fr = np.array([float(x["fundingRate"]) for x in out])
+    order = np.argsort(ft)
+    ft, fr = ft[order], fr[order]
+    keep = np.concatenate(([True], ft[1:] != ft[:-1]))
+    ft, fr = ft[keep], fr[keep]
     try:
-        pd.DataFrame({"dt": ft, "fr": fr}).to_csv(fpath, index=False)
+        first_ok = pd.Timestamp(ft[0]) <= START + pd.Timedelta(days=2) or pd.Timestamp(ft[0]) <= NOW - pd.Timedelta(days=30)
+        # 只有头尾覆盖完整时才落盘；半截数据不污染缓存（新上线品种按上市日起算）
+        if first_ok and pd.Timestamp(ft[-1]) >= NOW - pd.Timedelta(days=2):
+            pd.DataFrame({"dt": ft, "fr": fr}).to_csv(fpath, index=False)
+        else:
+            print(f"  [warn] {sym} 资金费数据不完整（{pd.Timestamp(ft[0])} ~ {pd.Timestamp(ft[-1])}），不写缓存")
     except Exception:
         pass
     return ft, fr
@@ -325,8 +357,11 @@ def run_symbol(sym, cap0=CAP0):
         if f["width"] < thr_pct:
             continue
         born = norm(f["born"])
-        exp = M.expire_time(d4, f)
-        exp_age = born + pd.Timedelta(hours=4 * MAX_AGE_BARS)   # 最多跟踪 90 根 4H，和实盘一致
+        exp_raw = M.expire_time(d4, f)
+        # expire_time 返回的是“穿透缺口那根 4H 的开盘时间”，真正失效要等它收盘（+4h）
+        exp = exp_raw + pd.Timedelta(hours=4)
+        # 与实盘对齐：缺口出生 bar 之后最多跟踪 MAX_AGE_BARS 根已收盘 4H（最后一根收盘时点在 +（MAX_AGE_BARS+1）*4h）
+        exp_age = born + pd.Timedelta(hours=4 * (MAX_AGE_BARS + 1))
         if exp_age < exp:
             exp = exp_age
         r = find_signal(f, exp)
@@ -369,11 +404,11 @@ def run_symbol(sym, cap0=CAP0):
         for m in range(j + 1, min(N, j + 1 + WAIT_BARS)):
             if sgn > 0:
                 if L[m] <= limit:
-                    fill = min(limit, O[m]) if O[m] < limit else limit
+                    fill = O[m] if O[m] < limit else limit
                     f_idx = m; break
             else:
                 if H[m] >= limit:
-                    fill = max(limit, O[m]) if O[m] > limit else limit
+                    fill = O[m] if O[m] > limit else limit
                     f_idx = m; break
         if fill is None:
             unfilled += 1; continue
@@ -382,18 +417,22 @@ def run_symbol(sym, cap0=CAP0):
         reason = "超时"
         for m in range(f_idx, min(N, f_idx + 1 + MAX_HOLD)):
             if sgn > 0:
+                # 同一根同时触发止损/止盈时按止损先成交（保守）；跳空开盘穿过止损按开盘价成交，再加滑点
                 if L[m] <= stop:
-                    exit_p, reason = stop, "止损"; break
+                    raw = O[m] if O[m] < stop else stop
+                    exit_p, reason = raw * (1 - SLIP), "止损"; break
                 if H[m] >= tp:
                     exit_p, reason = tp, "止盈"; break
             else:
                 if H[m] >= stop:
-                    exit_p, reason = stop, "止损"; break
+                    raw = O[m] if O[m] > stop else stop
+                    exit_p, reason = raw * (1 + SLIP), "止损"; break
                 if L[m] <= tp:
                     exit_p, reason = tp, "止盈"; break
         if exit_p is None:
             m = min(N, f_idx + MAX_HOLD) - 1
-            exit_p, reason = C[m], "超时"
+            # 超时按收盘市价平仓，吃单 + 滑点
+            exit_p, reason = (C[m] * (1 - SLIP) if sgn > 0 else C[m] * (1 + SLIP)), "超时"
         cand.append(dict(f_idx=f_idx, exit_idx=m, sgn=sgn, fill=fill, exit_p=exit_p,
                          reason=reason, dist=dist, stop=stop, limit=limit))
 
@@ -421,7 +460,11 @@ def run_symbol(sym, cap0=CAP0):
         for m in range(f_idx + 1, exit_idx):
             eq_curve.append(eq + sgn * (C[m] - fill) * qty)
         gross = sgn * (exit_p - fill) * qty
-        cost = notional * (FEE + SLIP) * 2
+        # 手续费分边：入场限价挂单 maker 0.02%；止盈限价 maker 0.02%；止损/超时吃单 0.05%（滑点已计入 exit_p）
+        entry_fee = fill * qty * FEE_MAKER
+        exit_rate = FEE_MAKER if reason == "止盈" else FEE_TAKER
+        exit_fee = exit_p * qty * exit_rate
+        cost = entry_fee + exit_fee
         fpv = 0.0
         if len(FT):
             t0 = np.datetime64(Tn[f_idx]); t1 = np.datetime64(Tn[exit_idx])
