@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v5.5（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v5.6（可移植版，逻辑与用户实盘一致）
 =====================================================
+v5.6（2026-12-19）：L3 四连判断在首根 s=0 时不再误取 c[-1]（最新一根），与回测引擎 v5.6 对齐；
+止损窗口兜底与实盘一致；策略参数（止损 L1→首次L2、RR1.5、缺口阈值、5% 杠杆）不变。全程只用已收盘 K 线。
 4H 三根 K 线留下缺口，宽度 >= 该品种「近 365 天（1 年）4H FVG 平均宽度 + 加点」-> 才跟踪
 加点：虚拟币永续 +1.0 个百分点；股票类永续（stock_symbols：SKHYNIX / SPCX）+0.5 个百分点
 有效：未被 4H 实体收盘穿透远端（影线刺穿不算），最多跟踪 90 根 4H
@@ -371,19 +373,24 @@ def check_levels(df5, df15, fvg, cfg):
     hit_idx = [e["idx"] for e in hits]
     for j in range(k-1, n):
         s = j - k + 1                              # 四连第一根的序号
+        x0 = max(s, 1)   # v5.6：s=0 时没有前置 K 线，从 1 起比较，避免 c[-1] 误取最新一根（未来数据）
         if kind == "bullish":
-            if not all(c[x] > c[x-1] for x in range(s, j+1)): continue
+            if not all(c[x] > c[x-1] for x in range(x0, j+1)): continue
         else:
-            if not all(c[x] < c[x-1] for x in range(s, j+1)): continue
+            if not all(c[x] < c[x-1] for x in range(x0, j+1)): continue
 
         # 必须已有二级信号：二级在四连第一根之前/当根，且三级距二级不超过窗口
         if not any(e <= s and j - e <= cfg["l2_to_l3_max_bars"] for e in hit_idx):
             continue
         # 止损参照（v5.5）：L1（15m 首次回区 zone_idx）→ 首次 L2（hits[0]）之间的区间极值影线
         # 做多取该区间最低 low、做空取最高 high，再外 stop_buffer；能走到这里说明已有 L2（上面已要求 hit_idx）
-        h0 = hits[0]["idx"]
-        za = zone_idx if zone_idx <= h0 else 0
-        stop_wick = l[za:h0+1].min() if kind == "bullish" else h[za:h0+1].max()
+        # v5.6：与实盘对齐，hits 为空或 h0<zone_idx 时退回四连区间兜底，避免从数组开头 0 取无关历史极值
+        h0 = hits[0]["idx"] if hits else None
+        if h0 is not None and h0 >= zone_idx:
+            stop_wick = l[zone_idx:h0+1].min() if kind == "bullish" else h[zone_idx:h0+1].max()
+        else:
+            zi = zone_idx if zone_idx <= j else s
+            stop_wick = l[zi:j+1].min() if kind == "bullish" else h[zi:j+1].max()
         res["l3"] = dict(time=sub.index[j], close=c[j],
                          bar_low=l[j], bar_high=h[j],              # 第四根 15m 的高低点（挂单位置）
                          first_low=l[s], first_high=h[s],          # 四连第一根的低/高点（旧口径，保留）
@@ -625,7 +632,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v5.5\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v5.6\n> 4H 缺口(≥近1年均值+虚拟币1.0%/股票类0.5%) + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -656,7 +663,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v5.5 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v5.6 启动（4H缺口≥近1年均值+虚拟币1.0%/股票类0.5% + 远端2% + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"

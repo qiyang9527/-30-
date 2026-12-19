@@ -1,6 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
-"""FVG 三级信号 · 回测引擎（可移植版，v5.5 口径）
-口径与实盘完全一致：
+"""FVG 三级信号 · 回测引擎（可移植版，v5.6 执行修正版）
+口径与实盘一致：
   4H FVG 宽度 >= 该品种近 365 天 4H FVG 宽度均值 + 加点（虚拟币永续 +1.0% / 股票类 SKHYNIX·SPCX +0.5%）（逐缺口时点计算）
   -> 缺口未被 4H 实体收盘穿透远端前有效（最长跟踪 90 根 4H）
   -> 15m 先回到缺口区、再到远端 2% 以内（L2）
@@ -8,7 +8,15 @@
   -> 限价单挂第 4 根 15m 的低点（多）/高点（空），等回踩成交（32 根 15m 有效）
   -> 止损（--stop-mode l1l2，v5.5 默认）= L1 首次进缺口 → L2 首次贴远端 之间的极值影线（多=最低 low / 空=最高 high）外扩 0.2%；
      --stop-mode farwick 为 v5.4 旧口径（L1 → L3 第四根之间最贴近远端的影线）-> 止盈 RR（v5.5 默认 1:1.5，可用 --rr 2 / --rr 3 对比）
-杠杆 = 5% ÷ 入场到止损距离（1~20 倍），动态权益（亏损后仓位自动缩小），maker 费率 + 滑点 + 币安资金费
+  杠杆 = 5% ÷ 入场到止损距离（1~20 倍），动态权益（亏损后仓位自动缩小），maker 费率 + 滑点 + 币安资金费
+
+v5.6 执行修正（对照 GPT 独立复核，仅修回测执行正确性；杠杆/5% 反推公式按用户决定保留不动）：
+  1. 信号确认时点：FVG 右根 4H 收盘（born+4h）后才允许在 15m 上找 L1/L2/L3，消除“缺口未确认即成交”的未来函数；
+  2. 同品种重叠持仓：同一品种同一时间最多持有一笔，新信号若在上一笔平仓前成交则弃单（重叠计数），不再资金复用；
+  3. 资金费时区：fundingTime 统一转 Asia/Shanghai 墙钟，与 K 线索引对齐（原 UTC naive 差 8 小时）；
+  4. 回撤双口径：主回撤按持仓期 15m 收盘盯市（含浮动盈亏），另保留仅平仓已实现权益的旧口径 dd_real；
+  5. 均值预热：4H 数据多取 AVG_DAYS+40 天用于“近一年平均缺口宽度”，窗口早期不再因样本不足回退 2%；
+  6. 负索引边界：四连收盘判断在 s=0（无前置 K 线）时不再误取 C[-1]，改为从 s+1 起比较。
 
 用法：
   python backtest.py                       # 默认最近 365 天、默认 6 品种
@@ -17,7 +25,7 @@
   python backtest.py --k 3 --min-gap 0.02  # 换参数做敏感性（--min-gap 现在是 30天无样本时的回退值）
 数据自动下载并缓存到 ./data/bt_cache/<SYMBOL>_<tf>.csv
 """
-import sys, os, time, argparse
+import sys, os, time, argparse, glob, re
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fvg_l3 as M
@@ -38,8 +46,10 @@ RISK, MAX_LEV = 0.05, 20
 FEE, SLIP = 0.0005, 0.0002
 CAP0 = 1000.0
 DAYS = 365
+WARMUP_DAYS = AVG_DAYS + 40                  # 4H 预热天数（近一年均值样本）
+CACHE_FRESH_HOURS = 24 * 7                   # 历史回测缓存新鲜度：7 天内直接复用，避免无网重下
 # 止损模式：l1l2=v5.5 新规则（L1 首次进缺口 → L2 首次贴远端 之间的极值影线外扩）；
-#          farwick=v5.4 旧规则（L1 → L3 第四根 之间最贴近远端的影线）
+#          farwick=v5.4 旧规则（L1 → L3 影线）
 STOP_MODE = "l1l2"
 
 _ap = argparse.ArgumentParser()
@@ -71,33 +81,83 @@ START_MS = int(START.tz_localize("Asia/Shanghai").timestamp() * 1000)
 COLS = ["open_time", "open", "high", "low", "close", "volume", "close_time", "qv", "n", "tb", "tq", "ig"]
 
 
-def download(sym, interval):
+def _fresh(df):
+    return len(df) > 0 and df.index[-1] >= (NOW - pd.Timedelta(hours=CACHE_FRESH_HOURS))
+
+
+def _reuse_longer_cache(sym, interval, need_start):
+    """预热复用：若同品种同周期已有更长窗口缓存（如 1825d）且覆盖交易起点、末根新鲜，直接用，不联网。"""
+    best, best_days = None, -1
+    for fp in glob.glob(os.path.join(DATA, f"{sym}_{interval}_*d*.csv")):
+        m = re.search(r"_(\d+)d", os.path.basename(fp))
+        if not m:
+            continue
+        d = int(m.group(1))
+        if d > best_days:
+            best_days, best = d, fp
+    if best is None:
+        return None
+    try:
+        df = pd.read_csv(best, parse_dates=["dt"]).set_index("dt").sort_index()
+    except Exception:
+        return None
+    # 复用只要求覆盖交易起点（允许 5 天容差，缓存末根略旧也可用于历史回测）；不强制 8h 新鲜
+    if df.index[0] <= need_start + pd.Timedelta(days=5):
+        return df
+    return None
+
+
+def download(sym, interval, warmup_days=0):
     # 缓存文件名带窗口长度（如 BTCUSDT_15m_1825d.csv）：不同 --days 各有各的缓存，互不污染；
-    # 首根可能是上市日、晚于 START（新币种没有 5 年数据），所以只要末根够新就复用
-    path = os.path.join(DATA, f"{sym}_{interval}_{DAYS}d.csv")
+    # warmup_days>0 时文件名带 _w<天数>，表示 4H 预热数据（起点提前，供近一年均值计算）。
+    tag = f"_w{warmup_days}" if warmup_days else ""
+    path = os.path.join(DATA, f"{sym}_{interval}_{DAYS}d{tag}.csv")
+    cached_df = None
     if os.path.exists(path):
-        df = pd.read_csv(path, parse_dates=["dt"])
-        if len(df) and df["dt"].iloc[-1] >= (NOW - pd.Timedelta(hours=8)):
-            return df.set_index("dt").sort_index()
-    start_ms = START_MS
-    out, cur = [], start_ms
+        try:
+            cdf = pd.read_csv(path, parse_dates=["dt"])
+            if len(cdf):
+                cached_df = cdf.set_index("dt").sort_index()
+                if cdf["dt"].iloc[-1] >= (NOW - pd.Timedelta(hours=CACHE_FRESH_HOURS)):
+                    return cached_df
+        except Exception:
+            cached_df = None
+    # 目标缓存缺失/不新鲜：优先复用更长窗口缓存（离线；任意 --days 都可复用 1825d）。
+    # 复用只要求覆盖交易窗口起点 START；warmup 预热仅联网下载时多取，离线复用不强制预热起点
+    # （更早的近一年均值样本若不足，由缺口均值的最小样本回退处理）。
+    long_df = _reuse_longer_cache(sym, interval, START)
+    if long_df is not None:
+        return long_df
+    start_ms = int((START - pd.Timedelta(days=warmup_days)).tz_localize("Asia/Shanghai").timestamp() * 1000)
+    out, cur, fail_streak = [], start_ms, 0
     for _ in range(200):
         try:
             r = requests.get("https://fapi.binance.com/fapi/v1/klines",
                              params=dict(symbol=sym, interval=interval, startTime=cur, limit=1500), timeout=20)
         except Exception:
+            fail_streak += 1
+            if fail_streak >= 5:
+                break
             time.sleep(2); continue
         if r.status_code != 200:
+            fail_streak += 1
+            if fail_streak >= 5:
+                break
             time.sleep(2); continue
         k = r.json()
         if not k:
             break
+        fail_streak = 0
         out += k
         cur = k[-1][0] + 1
         if len(k) < 1500:
             break
         time.sleep(0.12)
     if not out:
+        # 网络失败：回退已有旧缓存（历史回测可接受末根略旧），无缓存才放弃
+        if cached_df is not None:
+            print(f"  [warn] {sym} {interval} 下载失败，回退本地缓存（末根 {cached_df.index[-1]}）")
+            return cached_df
         return None
     df = pd.DataFrame(out, columns=COLS)
     df["dt"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
@@ -110,18 +170,31 @@ def download(sym, interval):
 
 
 def download_funding(sym):
-    out, cur = [], START_MS
+    # 资金费本地缓存（带窗口长度），命中即离线；时间统一转 Asia/Shanghai 墙钟，与 K 线索引对齐
+    fpath = os.path.join(DATA, f"{sym}_funding_{DAYS}d.csv")
+    if os.path.exists(fpath):
+        try:
+            fdf = pd.read_csv(fpath, parse_dates=["dt"])
+            if len(fdf):
+                return fdf["dt"].values, fdf["fr"].values
+        except Exception:
+            pass
+    out, cur, fail_streak = [], START_MS, 0
     for _ in range(40):   # 5 年=5475 条，每页 1000 条，约 6 页；留足余量
         try:
             r = requests.get("https://fapi.binance.com/fapi/v1/fundingRate",
-                             params=dict(symbol=sym, startTime=cur, limit=1000), timeout=20)
+                             params=dict(symbol=sym, startTime=cur, limit=1000), timeout=10)
         except Exception:
-            time.sleep(2); continue
+            fail_streak += 1
+            if fail_streak >= 3:
+                break
+            time.sleep(1); continue
         if r.status_code != 200:
             break
         k = r.json()
         if not k:
             break
+        fail_streak = 0
         out += k
         cur = k[-1]["fundingTime"] + 1
         if len(k) < 1000:
@@ -129,18 +202,23 @@ def download_funding(sym):
         time.sleep(0.12)
     if not out:
         return np.array([]), np.array([])
-    ft = pd.to_datetime([x["fundingTime"] for x in out], unit="ms").values
+    ft = pd.to_datetime([x["fundingTime"] for x in out], unit="ms", utc=True).tz_convert("Asia/Shanghai").tz_localize(None).values
     fr = np.array([float(x["fundingRate"]) for x in out])
+    try:
+        pd.DataFrame({"dt": ft, "fr": fr}).to_csv(fpath, index=False)
+    except Exception:
+        pass
     return ft, fr
 
 
 def run_symbol(sym, cap0=CAP0):
-    d4 = download(sym, "4h")
-    d15 = download(sym, "15m")
-    if d4 is None or d15 is None or len(d4) < 30 or len(d15) < 100:
+    # 4H 多取预热段（近一年均值样本）；15m 只取交易窗口
+    d4_full = download(sym, "4h", warmup_days=WARMUP_DAYS)
+    d15 = download(sym, "15m", warmup_days=0)
+    if d4_full is None or d15 is None or len(d4_full) < 30 or len(d15) < 100:
         return None
-    # 缓存里可能存着比本次窗口更长的数据（比如 5 年缓存跑 --days 365），统一裁到 START 之后
-    d4 = d4[d4.index >= START]
+    # 交易窗口统一裁到 START 之后（d4_full 可能含预热/更长历史）
+    d4 = d4_full[d4_full.index >= START]
     d15 = d15[d15.index >= START]
     if len(d4) < 30 or len(d15) < 100:
         return None
@@ -155,7 +233,9 @@ def run_symbol(sym, cap0=CAP0):
 
     def find_signal(fvg, exp):
         top, bot, kind = fvg["top"], fvg["bottom"], fvg["kind"]
-        start = np.searchsorted(T, np.datetime64(norm(fvg["born"])))
+        # v5.6：缺口右根 4H 收盘（born=右根开盘，+4h）后才确认，确认前的 15m 回踩不算信号
+        confirm = norm(fvg["born"]) + pd.Timedelta(hours=4)
+        start = np.searchsorted(T, np.datetime64(confirm))
         end = np.searchsorted(T, np.datetime64(norm(exp)))
         if end <= start + K:
             return None
@@ -173,11 +253,13 @@ def run_symbol(sym, cap0=CAP0):
         h0 = int(hit_idx[0])   # 首次 L2（贴远端）那根 15m，用于 v5.5 的 L1→L2 止损窗口
         for j in range(max(start + K - 1, K), end):
             s = j - K + 1
+            # v5.6：s=0 时没有前置 K 线，从 s+1 起比较，避免 C[x-1] 误取 C[-1]
+            x0 = max(s, 1)
             if kind == "bullish":
-                if not all(C[x] > C[x - 1] for x in range(s, j + 1)):
+                if not all(C[x] > C[x - 1] for x in range(x0, j + 1)):
                     continue
             else:
-                if not all(C[x] < C[x - 1] for x in range(s, j + 1)):
+                if not all(C[x] < C[x - 1] for x in range(x0, j + 1)):
                     continue
             # 三级必须在二级之后：四连第一根 >= 二级那根，且距二级不超过窗口
             if not np.any((hit_idx <= s) & (j - hit_idx <= MAX_WAIT)):
@@ -186,13 +268,15 @@ def run_symbol(sym, cap0=CAP0):
         return None
 
     # 每个缺口的最小宽度 = 出生时往前 AVG_DAYS（365 天）的 4H FVG 宽度均值 + 加点（虚拟币 1.0 / 股票类 0.5）
+    # 均值样本用含预热的 d4_full（窗口早期也有前 365 天样本）；交易缺口只取 START 之后出生的
     add_pct = STOCK_ADD_PCT if sym in STOCK_SYMS else AVG_ADD_PCT
-    raw = M.find_fvgs(d4, 0.0)
-    born_arr = pd.DatetimeIndex([norm(f["born"]) for f in raw])
-    width_arr = np.array([f["width"] for f in raw], dtype=float)
+    raw_all = M.find_fvgs(d4_full, 0.0)   # 含预热段，仅用于“近一年平均缺口宽度”样本
+    raw = M.find_fvgs(d4, 0.0)            # 交易窗口内缺口，f["i"] 与裁剪后的 d4 对齐
+    born_arr = pd.DatetimeIndex([norm(f["born"]) for f in raw_all])
+    width_arr = np.array([f["width"] for f in raw_all], dtype=float)
     sigs = []
     for k_i, f in enumerate(raw):
-        t_born = born_arr[k_i]
+        t_born = norm(f["born"])
         if t_born < Tn[0]:
             continue
         if AVG_DAYS > 0:
@@ -227,9 +311,8 @@ def run_symbol(sym, cap0=CAP0):
             continue
         sigs.append(dict(j=j, sgn=sgn, limit=limit, stop=stop))
 
-    rows, unfilled = [], 0
-    eq = cap0
-    eq_curve = [eq]
+    # ---- 先为每个信号模拟限价成交与出场（不依赖权益），得到候选交易 ----
+    cand, unfilled = [], 0
     for s in sigs:
         j, sgn, limit, stop = s["j"], s["sgn"], s["limit"], s["stop"]
         dist = abs(limit - stop) / limit
@@ -247,14 +330,7 @@ def run_symbol(sym, cap0=CAP0):
                     f_idx = m; break
         if fill is None:
             unfilled += 1; continue
-
-        lev = max(1, min(int(round(RISK / dist)), MAX_LEV))
-        notional = eq * lev
-        if notional > eq * 20:
-            notional = eq * 20
-        qty = notional / fill
         tp = fill + sgn * RR * abs(fill - stop)
-
         exit_p = None
         reason = "超时"
         for m in range(f_idx, min(N, f_idx + 1 + MAX_HOLD)):
@@ -271,27 +347,57 @@ def run_symbol(sym, cap0=CAP0):
         if exit_p is None:
             m = min(N, f_idx + MAX_HOLD) - 1
             exit_p, reason = C[m], "超时"
+        cand.append(dict(f_idx=f_idx, exit_idx=m, sgn=sgn, fill=fill, exit_p=exit_p,
+                         reason=reason, dist=dist))
 
+    # ---- 按成交时间串行：同品种同一时间最多一笔，上一笔未平则新信号弃单（不资金复用）----
+    cand.sort(key=lambda x: x["f_idx"])
+    rows, overlap_skip = [], 0
+    eq = cap0
+    eq_curve = [eq]        # 主口径：含持仓浮动盈亏（按 15m 收盘盯市）
+    realized_curve = [eq]  # 旧口径：仅平仓后已实现权益
+    busy_until = -1
+    for c in cand:
+        f_idx, exit_idx, sgn, fill, exit_p, reason, dist = (
+            c["f_idx"], c["exit_idx"], c["sgn"], c["fill"], c["exit_p"], c["reason"], c["dist"])
+        if f_idx < busy_until:
+            overlap_skip += 1
+            continue
+        # 杠杆公式按用户决定保留：5% ÷ 止损距离，1~20x，max(1) 下限不动
+        lev = max(1, min(int(round(RISK / dist)), MAX_LEV))
+        notional = eq * lev
+        if notional > eq * 20:
+            notional = eq * 20
+        qty = notional / fill
+        # 持仓期按 15m 收盘盯市，记录浮动权益（不含资金费，资金费平仓时一次性计）
+        for m in range(f_idx + 1, exit_idx):
+            eq_curve.append(eq + sgn * (C[m] - fill) * qty)
         gross = sgn * (exit_p - fill) * qty
         cost = notional * (FEE + SLIP) * 2
         fpv = 0.0
         if len(FT):
-            t0 = np.datetime64(Tn[f_idx]); t1 = np.datetime64(Tn[m])
+            t0 = np.datetime64(Tn[f_idx]); t1 = np.datetime64(Tn[exit_idx])
             mask = (FT >= t0) & (FT <= t1)
             fpv = -sgn * (FR[mask].sum() if mask.any() else 0.0) * notional
         pnl = gross - cost + fpv
         eq += pnl
         eq_curve.append(eq)
+        realized_curve.append(eq)
+        busy_until = exit_idx
         rows.append(dict(t=Tn[f_idx], pnl=pnl, lev=lev, reason=reason, eq=eq, dist=dist))
 
     if not rows:
         return dict(sym=sym, start=d4.index[0], end=d4.index[-1], sigs=len(sigs), filled=0,
-                    unfilled=unfilled, eq=cap0, ret=0.0, dd=0.0, win=0.0, stop=0, tp=0, to=0, lev=0)
+                    unfilled=unfilled, overlap=overlap_skip, eq=cap0, ret=0.0, dd=0.0, dd_real=0.0,
+                    win=0.0, stop=0, tp=0, to=0, lev=0)
     df = pd.DataFrame(rows)
     curve = pd.Series(eq_curve)
     dd = ((curve - curve.cummax()) / curve.cummax()).min() * 100
+    rcurve = pd.Series(realized_curve)
+    dd_real = ((rcurve - rcurve.cummax()) / rcurve.cummax()).min() * 100
     return dict(sym=sym, start=d4.index[0], end=d4.index[-1], sigs=len(sigs), filled=len(df),
-                unfilled=unfilled, eq=eq, ret=(eq / cap0 - 1) * 100, dd=dd,
+                unfilled=unfilled, overlap=overlap_skip, eq=eq, ret=(eq / cap0 - 1) * 100, dd=dd,
+                dd_real=dd_real,
                 win=(df["pnl"] > 0).mean() * 100, stop=(df["reason"] == "止损").sum(),
                 tp=(df["reason"] == "止盈").sum(), to=(df["reason"] == "超时").sum(),
                 lev=df["lev"].mean(), maxlev=df["lev"].max(), worst=df["pnl"].min(),
@@ -299,14 +405,16 @@ def run_symbol(sym, cap0=CAP0):
 
 
 if __name__ == "__main__":
-    print(f"窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x")
+    print(f"[v5.6 执行修正] 窗口：最近 {DAYS} 天（{START:%Y-%m-%d} ~ {NOW:%Y-%m-%d}）　K={K} 缺口>=近1年均值+加密{AVG_ADD_PCT:g}%/股票{STOCK_ADD_PCT:g}%　RR=1:{RR:g}　止损模式={STOP_MODE}（外扩{STOP_BUF*100:.1f}%）　风险{RISK*100:.0f}%　杠杆上限{MAX_LEV}x（杠杆公式保留不动）")
     print()
     res = []
     for s in SYMS:
         try:
             r = run_symbol(s)
         except Exception as e:
+            import traceback
             print(f"{NAMES[s]:<10} 异常 {type(e).__name__}: {e}")
+            traceback.print_exc()
             continue
         if r is None:
             print(f"{NAMES[s]:<10} 数据不足，跳过")
@@ -318,16 +426,17 @@ if __name__ == "__main__":
         print(f"{NAMES[s]:<10} {r['start']:%m-%d}~{r['end']:%m-%d} {days:>3}d  "
               f"信号{r['sigs']:>3}  成交{r['filled']:>3}({fill_rate:>3.0f}%)  胜率{r['win']:>5.1f}%  "
               f"止盈{r['tp']:>2}/止损{r['stop']:>2}/超时{r['to']:>2}  "
-              f"期末{r['eq']:>8,.0f}U  收益{r['ret']:>+7.2f}%  回撤{r['dd']:>+6.2f}%  "
-              f"均杠杆{r['lev']:>4.1f}x  月均{per_month:>3.1f}笔")
-    print("-" * 118)
+              f"期末{r['eq']:>8,.0f}U  收益{r['ret']:>+7.2f}%  "
+              f"回撤{r['dd']:>+6.2f}%(浮)/{r['dd_real']:>+6.2f}%(已)  "
+              f"重叠弃{r['overlap']:>2}  均杠杆{r['lev']:>4.1f}x  月均{per_month:>3.1f}笔")
+    print("-" * 132)
     if res:
         rets = [r["ret"] for r in res]
         print(f"各自 1000U 动态权益：平均 {np.mean(rets):+.2f}%　正收益 {sum(1 for x in rets if x>0)}/{len(rets)}　"
               f"最好 {max(rets):+.2f}%　最差 {min(rets):+.2f}%")
 
     print()
-    print("组合口径（每品种等分 1000U，各 166.7U 起，动态权益）：")
+    print("组合口径（每品种等分 1000U，各 166.7U 起，动态权益；同品种不重叠，跨品种仍独立账户）：")
     # 仓位/杠杆都按权益等比例缩放（lev 只由止损距离决定），所以 166.7U 的收益% 和 1000U 完全一样，直接按比例换算，不重跑
     cap_each = CAP0 / len(SYMS)
     total = 0.0
@@ -337,3 +446,5 @@ if __name__ == "__main__":
         print(f"  {NAMES[r['sym']]:<10} {cap_each:>7.1f}U -> {eq_c:>8.1f}U  ({r['ret']:>+6.2f}%)")
     if total:
         print(f"  合计 {CAP0:,.0f}U -> {total:,.0f}U  ({(total/CAP0-1)*100:+.2f}%)")
+    print()
+    print("回撤口径：(浮)=持仓按 15m 收盘盯市、含浮动盈亏（主口径，对照 GPT 修正版）；(已)=仅平仓已实现权益（旧口径）。")
