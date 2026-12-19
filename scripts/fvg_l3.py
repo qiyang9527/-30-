@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-FVG 三级信号监控器 v6.1（可移植版，逻辑与用户实盘一致）
+FVG 三级信号监控器 v6.2（可移植版，逻辑与用户实盘一致）
 =====================================================
-v6.1（2026-12-19）：v6.0 精华版基础上去掉只做多限制，多空双向都做（做空要求 4H 收盘 < SMA200 顺势）。其余不变：缺口加点统一 +0.5%、4H SMA200 趋势同向、杠杆过滤 4~10x、止盈 RR 1:3。
+v6.2（2026-12-19）：v6.1 多空双向基础把缺口加点统一降到 +0.2%（原 +0.5%），扩大机会池。其余不变：4H SMA200 趋势同向、杠杆过滤 4~10x、止盈 RR 1:3。
 v5.8（2026-12-19）：① 盈亏比 RR 1:1.5 -> 1:2.5；② 标的扩到 9 个：原 6 个 + SOLUSDT / XRPUSDT / BNBUSDT；
 ③ 新增 BLACKLIST 永久黑名单（DOGEUSDT），每月更新标的时自动剔除。实盘与回测同步。
 v5.7（2026-12-19）：① L2 收紧——价格至少回踩缺口一半（中点 mid=(bot+top)/2）才算二级信号
@@ -76,9 +76,9 @@ CFG = dict(
     tf_l3="15m",                # 三级信号：15m 连续收盘确认
     min_gap_pct=0.02,           # 4H 缺口最小宽度回退值（仅当近 avg_days 天一个 FVG 都没有时才用）
     avg_days=365,               # 每品种最小缺口宽度 = 该品种近 N 天（1 年）4H FVG 宽度的算术平均
-    avg_add_pct=0.5,            # 虚拟币永续：均值 + 0.5 个百分点（v6.0 与股票类统一）
-    stock_add_pct=0.5,          # 股票类永续：均值 + 0.5 个百分点
-    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（其余都按虚拟币永续 +0.5%）
+    avg_add_pct=0.2,            # v6.2：所有品种均值 + 0.2 个百分点（原 +0.5%）
+    stock_add_pct=0.2,          # v6.2：股票类永续同样 + 0.2 个百分点
+    stock_symbols=["SKHYNIXUSDT", "SPCXUSDT"],  # 股票类永续名单（v6.2 起与虚拟币统一 +0.2%）
     fvg_hist_bars=2400,         # 拉 4H 历史根数（1 年 2190 根 + 余量），用于算上面这个均值
     max_age_bars=90,            # 缺口最多跟踪 90 根 4H
     near_far_pct=0.02,          # [v5.7 废弃] 原「远端 2%」L2 门槛，保留仅为兼容旧引用，不再参与命中
@@ -301,11 +301,11 @@ def gap_mean_pct(df4, days=365):
 
 
 def add_pct_for(sym, cfg):
-    """该品种的加点：股票类永续 stock_add_pct（0.5），其余（虚拟币等）avg_add_pct（0.5）。"""
+    """该品种的加点：股票类永续 stock_add_pct（0.2），其余（虚拟币等）avg_add_pct（0.2）。"""
     stocks = [x.upper() for x in cfg.get("stock_symbols", [])]
     if sym and sym.upper() in stocks:
-        return cfg.get("stock_add_pct", 0.5)
-    return cfg.get("avg_add_pct", 0.5)
+        return cfg.get("stock_add_pct", 0.2)
+    return cfg.get("avg_add_pct", 0.2)
 
 
 def symbol_min_gap(df4, cfg, sym=None):
@@ -537,7 +537,7 @@ def scan_once(cfg, st):
             log(f"{sym} 数据拉取失败"); continue
         ok_syms.append(sym)
 
-        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.0 统一 0.5）
+        # 每品种最小缺口宽度 = 该品种近 avg_days 天 4H FVG 宽度均值 + 加点（v6.2 统一 0.2）
         min_pct, med = symbol_min_gap(d4, cfg, sym)
         _log_min_pct(sym, med, min_pct, cfg)
 
@@ -689,7 +689,7 @@ if __name__ == "__main__":
             print(f'   2) 在 {ROOT} 建 .env 文件，写一行：FVG_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key')
             sys.exit(1)
         names = " · ".join(s.replace("USDT", "") for s in CFG["symbols"])
-        ok = push(f"### ✅ FVG 信号监控 v6.1\n> 4H 缺口(≥近1年均值+统一+0.5%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
+        ok = push(f"### ✅ FVG 信号监控 v6.2\n> 4H 缺口(≥近1年均值+统一+0.2%) + L2回踩缺口一半(中点) + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}\n> {names}")
         sys.exit(0 if ok else 1)
 
     if mode == "init":
@@ -720,7 +720,7 @@ if __name__ == "__main__":
         lock = acquire_single_instance()
         if lock is None:
             log("已有实例在运行，本次退出"); sys.exit(0)
-        log("="*60); log(f"FVG 信号监控 v6.1 启动（4H缺口≥近1年均值+统一+0.5% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
+        log("="*60); log(f"FVG 信号监控 v6.2 启动（4H缺口≥近1年均值+统一+0.2% + L2回踩缺口一半中点 + 仅推缺口确认后新形成L3 + L2后15m连续{CFG['consec_bars']}根收盘确认 + 止损L1→首次L2区间极值外0.2% + 趋势SMA200同向 + 多空双向 + 杠杆4~10x + 1:{CFG['rr']:g}，5分钟一轮）")
         log(f"推送开关：总开关={CFG['notify_enabled']}　一级={CFG['notify_l1']}　二级={CFG['notify_l2']}　三级={CFG['notify_l3']}")
         if not WEBHOOK:
             log("!! 警告：没有配置 FVG_WEBHOOK，信号只会写日志、不会推送。"

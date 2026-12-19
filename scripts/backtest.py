@@ -48,8 +48,8 @@ os.makedirs(DATA, exist_ok=True)
 K, MIN_GAP, NEAR, RR = 4, 0.02, 0.02, 3.0   # NEAR 仅为兼容旧 --near 保留；v5.7 起 L2 用 RETRACE 中点；v6.0 RR=3.0
 RETRACE = 0.5   # v5.7：L2 回踩缺口比例，0.5=中点（替代原 NEAR 远端 2%）
 STOP_BUF, MAX_WAIT, WAIT_BARS, MAX_HOLD = 0.002, 32, 32, 480
-AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 0.5, 90
-STOCK_ADD_PCT = 0.5
+AVG_DAYS, AVG_ADD_PCT, MAX_AGE_BARS = 365, 0.2, 90
+STOCK_ADD_PCT = 0.2
 STOCK_SYMS = {"SKHYNIXUSDT", "SPCXUSDT"}     # 股票类永续：+0.5%；其余（虚拟币等）：+1.0%
 RISK, MAX_LEV = 0.05, 20
 FEE, SLIP = 0.0005, 0.0002

@@ -120,9 +120,9 @@ Linux 用 `nohup` 或 systemd，cron 每 5 分钟跑一个等价看门狗（判�
 | `symbols` | 9 个币安永续（v5.8：BTC/ETH/SOL/XRP/BNB/XAU/XAG/SKHYNIX/SPCX） | 盯哪些合约 |
 | `blacklist` | `DOGEUSDT` | 永久黑名单，每月更新 symbols 时自动剔除 |
 | `avg_days` | `365` | 最小缺口宽度 = 该品种近 N 天 4H FVG 宽度平均值 |
-| `avg_add_pct` | `0.5` | v6.0：虚拟币平均值上浮 0.5 个百分点（与股票类统一） |
+| `avg_add_pct` | `0.2` | v6.2：所有品种平均值上浮 0.2 个百分点（原 +0.5%） |
 | `stock_add_pct` | `0.5` | 股票类永续平均值上浮 0.5 个百分点 |
-| `stock_symbols` | `SKHYNIXUSDT, SPCXUSDT` | 股票类永续名单（v6.0 起所有品种统一 +0.5%） |
+| `stock_symbols` | `SKHYNIXUSDT, SPCXUSDT` | 股票类永续名单（v6.2 起所有品种统一 +0.2%） |
 | `fvg_hist_bars` | `2400` | 每轮拉多少根 4H 历史（1 年 2190 根 + 余量）算上面的均值 |
 | `min_gap_pct` | `0.02` | 近 365 天无 FVG 样本时才用的回退宽度（2%） |
 | `near_far_pct` | `0.02` | 距缺口远端多少算二级 |
