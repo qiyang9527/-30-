@@ -237,12 +237,16 @@ GATE_API = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
 
 def fetch_gate(symbol, tf, limit=500, retries=3, end_time=None):
     contract = symbol.replace("USDT", "_USDT")
-    for _ in range(retries):
+    # 修复：本机直连 Gate 常超时，备用源必须也能走代理，否则"切 Gate"等于没切
+    routes = [PROXY, None] if PROXY else [None]
+    for _ in range(max(retries, len(routes) * 2)):
+        route = routes[_ % len(routes)]
+        px = {"http": route, "https": route} if route else None
         try:
             params = dict(contract=contract, interval=tf, limit=min(limit, 1000))
             if end_time is not None:
                 params["to"] = int(end_time // 1000)
-            r = requests.get(GATE_API, params=params, timeout=20)
+            r = requests.get(GATE_API, params=params, timeout=12, proxies=px)
             if r.status_code != 200:
                 time.sleep(2); continue
             k = r.json()
@@ -264,6 +268,33 @@ def fetch_gate(symbol, tf, limit=500, retries=3, end_time=None):
         except Exception:
             time.sleep(2)
     return None
+
+
+_HIST_CACHE = {}          # (symbol, tf) -> DataFrame，进程内历史缓存（重启后自动重建）
+
+
+def get_hist(sym, tf, limit, force=None):
+    """带缓存的历史取数：缓存命中就只拉最近 60 根做增量拼接；拉不到尾部时返回 None（绝不用过期数据出信号）。"""
+    key = (sym, tf)
+    cached = _HIST_CACHE.get(key)
+    if cached is not None and len(cached) >= min(limit, 200):
+        tail = fetch(sym, tf, 60)
+        if tail is not None and len(tail) > 0:
+            src0 = cached.attrs.get("source")
+            src1 = tail.attrs.get("source")
+            if src0 and src1 and src0 != src1:
+                d = fetch_hist(sym, tf, limit, force=force)     # 换源了，整段重建，避免两个交易所价格混拼
+            else:
+                d = pd.concat([cached, tail])
+                d = d[~d.index.duplicated(keep="last")].sort_index().iloc[-limit:]
+                d.attrs["source"] = src1 or src0 or "unknown"
+        else:
+            return None
+    else:
+        d = fetch_hist(sym, tf, limit, force=force)
+    if d is not None and len(d) > 0:
+        _HIST_CACHE[key] = d
+    return d
 
 
 def fetch_hist(symbol, tf, limit, force=None):
@@ -609,24 +640,25 @@ def scan_once(cfg, st):
     global _FAIL_ROUNDS, _OUTAGE_ON
     new = 0
     ok_syms, bad_syms = [], []
+    save_state(st)          # 心跳：轮询开始先落一次 state，避免网络慢导致看门狗误判停滞
     for sym in cfg["symbols"]:
         # 同一轮 4H/5m/15m 强制同一交易所，翻页失败整轮换 Gate 重取，避免 Binance/Gate 价格混用
         d4 = d5 = d15 = None
         for attempt in (None, "gate"):
-            d4 = fetch_hist(sym, cfg["tf_fvg"], limit=cfg.get("fvg_hist_bars", 2400), force=attempt)
+            d4 = get_hist(sym, cfg["tf_fvg"], cfg.get("fvg_hist_bars", 2400), force=attempt)
             if d4 is None:
                 continue
-            _src = d4.attrs.get("source") or "binance"
-            d5 = fetch(sym, cfg["tf_l1"], limit=1500, force=_src)
             # 修复：15m 窗口必须覆盖缺口最大跟踪期（max_age_bars 90 根 4H = 15 天 = 1440 根 15m）。
-            # 原来只取 600 根（6.25 天），导致出生超过 6 天的缺口在窗口里看不到 L1/回踩，
-            # 会被判成「没有二级信号」，静默丢单，且止损区间被截断、比回测更紧。
-            d15 = fetch(sym, cfg["tf_l3"], limit=1500, force=_src)
-            if d5 is not None and d15 is not None:
+            # 原来只取 600 根（6.25 天），出生超过 6 天的缺口看不到 L1/回踩，静默丢单、止损区间也被截断。
+            d15 = get_hist(sym, cfg["tf_l3"], 1500, force=attempt)
+            if d15 is None:
+                d4 = None
+                continue
+            # 一级推送关掉时不必取 5m（省一次请求）；L1 用 15m 代算，反正不推
+            d5 = get_hist(sym, cfg["tf_l1"], 1500, force=attempt) if cfg.get("notify_l1") else d15
+            if d5 is not None:
                 break
             d4 = d5 = d15 = None
-            if _src == "gate":
-                break
         if d4 is None or d5 is None or d15 is None:
             bad_syms.append(sym)
             log(f"{sym} 数据拉取失败"); continue
