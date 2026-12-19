@@ -60,6 +60,9 @@ CACHE_FRESH_HOURS = 24 * 7                   # 历史回测缓存新鲜度：7 �
 # 止损模式：l1l2=v5.5 新规则（L1 首次进缺口 → L2 首次贴远端 之间的极值影线外扩）；
 #          farwick=v5.4 旧规则（L1 → L3 影线）
 STOP_MODE = "l1l2"
+TREND_MODE = "none"      # 可选趋势过滤：none / sma50 / sma200（4H 收盘价 vs 均线，信号确认时点判定）
+LONG_ONLY = False        # 只做多
+LEV_MIN, LEV_MAX = 0.0, 999.0   # 杠杆过滤（按 5%/止损距离 取整后的杠杆）
 
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--days", type=int, default=365)
@@ -74,11 +77,17 @@ _ap.add_argument("--max-lev", type=int, default=MAX_LEV)
 _ap.add_argument("--capital", type=float, default=CAP0)
 _ap.add_argument("--stop-mode", default=STOP_MODE, choices=["l1l2", "farwick"],
                 help="l1l2=v5.5 L1→L2 极值影线；farwick=v5.4 L1→L3 影线")
+_ap.add_argument("--trend", default=TREND_MODE, choices=["none", "sma50", "sma200"],
+                help="趋势过滤：信号方向须与 4H 均线方向一致（多=收盘>均线，空=收盘<均线）")
+_ap.add_argument("--long-only", action="store_true", help="只做多")
+_ap.add_argument("--lev-min", type=float, default=LEV_MIN, help="只保留该杠杆及以上的信号")
+_ap.add_argument("--lev-max", type=float, default=LEV_MAX, help="只保留该杠杆及以下的信号")
 if __name__ == "__main__":
     _a = _ap.parse_args()
     DAYS, K, MIN_GAP, NEAR, RR, RETRACE = _a.days, _a.k, _a.min_gap, _a.near, _a.rr, _a.retrace
     RISK, MAX_LEV, CAP0 = _a.risk, _a.max_lev, _a.capital
     STOP_MODE = _a.stop_mode
+    TREND_MODE, LONG_ONLY, LEV_MIN, LEV_MAX = _a.trend, _a.long_only, _a.lev_min, _a.lev_max
     if _a.symbols:
         SYMS = [s.strip().upper() for s in _a.symbols.split(",") if s.strip()]
         SYMS = [s for s in SYMS if s not in BLACKLIST]
@@ -228,6 +237,23 @@ def run_symbol(sym, cap0=CAP0):
     d15 = download(sym, "15m", warmup_days=0)
     if d4_full is None or d15 is None or len(d4_full) < 30 or len(d15) < 100:
         return None
+    # 可选趋势过滤：用信号确认时点之前最近一根已收盘 4H 的收盘价 vs SMA50/SMA200
+    _d4c = d4_full["close"].values
+    _d4idx = d4_full.index.values
+    _sma = None
+    if TREND_MODE == "sma50":
+        _sma = pd.Series(_d4c).rolling(50).mean().values
+    elif TREND_MODE == "sma200":
+        _sma = pd.Series(_d4c).rolling(200).mean().values
+
+    def trend_ok(ts, sgn):
+        if _sma is None:
+            return True
+        cut = np.datetime64(pd.Timestamp(ts) - pd.Timedelta(hours=4))
+        p = int(np.searchsorted(_d4idx, cut, side="right")) - 1
+        if p < 0 or not np.isfinite(_sma[p]):
+            return False
+        return (_d4c[p] > _sma[p]) if sgn > 0 else (_d4c[p] < _sma[p])
     # 交易窗口统一裁到 START 之后（d4_full 可能含预热/更长历史）
     d4 = d4_full[d4_full.index >= START]
     d15 = d15[d15.index >= START]
@@ -320,6 +346,15 @@ def run_symbol(sym, cap0=CAP0):
             wick = L[zi:j + 1].min() if sgn > 0 else H[zi:j + 1].max()
         stop = wick * (1 - STOP_BUF) if sgn > 0 else wick * (1 + STOP_BUF)
         if (limit - stop) * sgn <= 0:
+            continue
+        if LEV_MIN > 0 or LEV_MAX < 999:
+            _dist0 = abs(limit - stop) / limit
+            _lev0 = max(1, min(int(round(RISK / _dist0)), MAX_LEV))
+            if _lev0 < LEV_MIN or _lev0 > LEV_MAX:
+                continue
+        if LONG_ONLY and sgn < 0:
+            continue
+        if not trend_ok(Tn[j], sgn):
             continue
         sigs.append(dict(j=j, sgn=sgn, limit=limit, stop=stop))
 
